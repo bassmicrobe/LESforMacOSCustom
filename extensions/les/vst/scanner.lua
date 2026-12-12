@@ -16,8 +16,11 @@
 --  or removed plugins on subsequent runs.       --
 ---------------------------------------------------
 
-local scanner = {}
+local scanner = require("vst.scannerstorage")(_ENV)
 local MAX_MODULEINFO_BYTES = 4 * 1024 * 1024
+local VST3_SCAN_BATCH_SIZE = 12
+local VST3_SCAN_YIELD_SECONDS = 0.01
+local VST3_SCAN_BUDGET_NANOSECONDS = 8 * 1000 * 1000
 local windowframe = require("util.windowframe")
 
 ---@type hs.webview|nil
@@ -143,8 +146,6 @@ local function closeScanProgress()
     end
 end
 
-local CACHE_FILE = "plugin_cache.json"
-
 -- ── Keyword heuristic map ──────────────────────────────────────────────
 -- Matched case-insensitively with plain substring search (not Lua patterns).
 -- First matching category in this list wins; within a category, first matching keyword wins.
@@ -215,71 +216,6 @@ local VST3_SUBCAT_MAP = {
     { "Fx",                 "Effects" },
     { "Instrument",         "Instruments" },
 }
-
--- ── Preferred category order for menuconfig.ini generation ─────────────
-local CATEGORY_ORDER = {
-    "Instruments", "Synthesizer", "Sampler", "Generator",
-    "Compressor", "EQ", "Reverb", "Delay", "Distortion",
-    "Modulation", "Pitch", "Mastering", "Utility",
-    "MIDI Effect", "Effects",
-}
-
--- ═══════════════════════════════════════════════════════════════════════
---  Cache: stores scan results to enable incremental diff scanning
--- ═══════════════════════════════════════════════════════════════════════
-
----@return string
-local function cacheFilePath()
-    return strJoinPaths(ScriptUserResourcesPath, CACHE_FILE)
-end
-
---- Load cached scan data from disk.
---- Returns { plugins = { [name] = { category, format } }, scanned_at = timestamp }
----@return table
-function scanner.loadCache()
-    local path = cacheFilePath()
-    local f = io.open(path, "r")
-    if not f then return { plugins = {}, scanned_at = 0 } end
-    local raw = f:read("*a")
-    f:close()
-    if not raw or raw == "" then return { plugins = {}, scanned_at = 0 } end
-    local ok, data = pcall(hs.json.decode, raw)
-    if ok and type(data) == "table" and type(data.plugins) == "table" then
-        return data
-    end
-    return { plugins = {}, scanned_at = 0 }
-end
-
---- Save scan cache to disk.
----@param data table
-function scanner.saveCache(data)
-    ShellCreateDirectory(ScriptUserResourcesPath)
-    local path = cacheFilePath()
-    -- Guard + atomic write, and DON'T fail silently: a swallowed write error
-    -- left scanned_at unpersisted, degrading every subsequent run to a full rescan.
-    local ok, json = pcall(hs.json.encode, data, true)
-    if not ok or type(json) ~= "string" then
-        print("[LES][scanner] saveCache: JSON encode failed; cache not written")
-        return false
-    end
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then
-        print("[LES][scanner] saveCache: cannot open cache for write: " .. tostring(tmp))
-        return false
-    end
-    f:write(json)
-    if not f:close() then
-        os.remove(tmp)
-        print("[LES][scanner] saveCache: failed to finalize cache write")
-        return false
-    end
-    if not os.rename(tmp, path) then
-        os.remove(tmp)
-        return false
-    end
-    return true
-end
 
 -- ═══════════════════════════════════════════════════════════════════════
 --  Classification
@@ -417,9 +353,20 @@ function scanner.scanAUAsync(callback)
     return taskOrError
 end
 
---- Scan VST3 plugins by reading moduleinfo.json from .vst3 bundles.
----@return table
-function scanner.scanVST3()
+-- Locate literal keys in C before applying a small anchored Lua pattern. Running
+-- three unanchored patterns across each 4 MiB file can monopolize the run loop.
+local function metadataValue(raw, key, valuePattern)
+    local offset = 1
+    while true do
+        local _, keyEnd = raw:find('"' .. key .. '"', offset, true)
+        if not keyEnd then return nil end
+        local value = raw:match("^%s*:%s*" .. valuePattern, keyEnd + 1)
+        if value then return value end
+        offset = keyEnd + 1
+    end
+end
+
+local function collectVST3Plugins(yieldEntry)
     local results = {}
     local searchPaths = {
         "/Library/Audio/Plug-Ins/VST3",
@@ -443,9 +390,9 @@ function scanner.scanVST3()
                         local raw = mf:read(MAX_MODULEINFO_BYTES + 1)
                         mf:close()
                         if raw and #raw <= MAX_MODULEINFO_BYTES then
-                            local subcat = raw:match('"sub_categories"%s*:%s*"([^"]+)"')
-                                or raw:match('"subcategories"%s*:%s*%[%s*"([^"]+)"')
-                                or raw:match('"category"%s*:%s*"([^"]+)"')
+                            local subcat = metadataValue(raw, "sub_categories", '"([^"]+)"')
+                                or metadataValue(raw, "subcategories", '%[%s*"([^"]+)"')
+                                or metadataValue(raw, "category", '"([^"]+)"')
                             category = scanner.classifyByVST3Subcat(subcat)
                         end
                     end
@@ -460,10 +407,50 @@ function scanner.scanVST3()
                         category = category,
                     })
                 end
+                if yieldEntry then yieldEntry() end
             end
         end
     end
     return results
+end
+
+--- Scan VST3 plugins synchronously. Retained for non-UI callers.
+---@return table
+function scanner.scanVST3()
+    return collectVST3Plugins()
+end
+
+--- Scan VST3 metadata in bounded batches so windows and hotkeys remain responsive.
+---@param callback fun(results: table|nil, err: string|nil)
+---@return boolean started
+---@return string|nil err
+function scanner.scanVST3Async(callback)
+    if type(callback) ~= "function" then return false, "VST3 scan callback must be a function" end
+    if not hs.timer or type(hs.timer.doAfter) ~= "function" then
+        return false, "hs.timer is unavailable"
+    end
+    local worker = coroutine.create(function()
+        return collectVST3Plugins(coroutine.yield)
+    end)
+    local monotonicTime = type(hs.timer.absoluteTime) == "function" and hs.timer.absoluteTime or nil
+    local function step()
+        local startedAt = monotonicTime and monotonicTime()
+        for _ = 1, VST3_SCAN_BATCH_SIZE do
+            local ok, result = coroutine.resume(worker)
+            if not ok then
+                callback(nil, tostring(result))
+                return
+            end
+            if coroutine.status(worker) == "dead" then
+                callback(result, nil)
+                return
+            end
+            if startedAt and monotonicTime() - startedAt >= VST3_SCAN_BUDGET_NANOSECONDS then break end
+        end
+        hs.timer.doAfter(VST3_SCAN_YIELD_SECONDS, step)
+    end
+    hs.timer.doAfter(0, step)
+    return true
 end
 
 -- ═══════════════════════════════════════════════════════════════════════
@@ -514,8 +501,7 @@ end
 ---@param current table<string, table>
 ---@return table added
 ---@return table removed
----@return table all
-local function computeDiffAndUpdateCache(cache, current)
+local function computeDiff(cache, current)
     local added = {}
     local removed = {}
 
@@ -531,13 +517,13 @@ local function computeDiffAndUpdateCache(cache, current)
         end
     end
 
-    local cacheSaved = scanner.saveCache({
-        plugins    = current,
-        scanned_at = math.floor(hs.timer.secondsSinceEpoch()),
-    })
+    return added, removed
+end
 
-    local cacheError = cacheSaved and nil or "plugin cache write failed"
-    return added, removed, current, cacheError
+local function updateCache(current)
+    if not scanner.saveCache({plugins = current, scanned_at = math.floor(hs.timer.secondsSinceEpoch())}) then
+        return "plugin cache write failed"
+    end
 end
 
 --- Perform incremental scan. Returns added, removed, and full results.
@@ -547,232 +533,8 @@ end
 function scanner.incrementalScan()
     local cache = scanner.loadCache()
     local current = scanner.fullScan()
-    return computeDiffAndUpdateCache(cache, current)
-end
-
--- ═══════════════════════════════════════════════════════════════════════
---  menuconfig.ini generation and merging
--- ═══════════════════════════════════════════════════════════════════════
-
---- Group a flat plugin map by category.
----@param plugins table<string, table>
----@return table<string, table[]>
-local function groupByCategory(plugins)
-    local categorized = {}
-    for name, info in pairs(plugins) do
-        local cat = info.category
-        if not categorized[cat] then categorized[cat] = {} end
-        table.insert(categorized[cat], { name = name, format = info.format })
-    end
-    for _, list in pairs(categorized) do
-        table.sort(list, function(a, b) return a.name < b.name end)
-    end
-    return categorized
-end
-
---- Generate a full menuconfig.ini string from a plugin map.
----@param plugins table<string, table>
----@return string
-function scanner.generateMenuconfig(plugins)
-    local categorized = groupByCategory(plugins)
-    local lines = {}
-    local function add(line) lines[#lines + 1] = line end
-
-    add("; Auto-generated by LES Plugin Scanner")
-    add("; " .. os.date("%Y-%m-%d %H:%M:%S"))
-    add("; Feel free to edit, rearrange, or add plugins manually")
-    add("")
-
-    local used = {}
-    for _, cat in ipairs(CATEGORY_ORDER) do
-        local list = categorized[cat]
-        if list and #list > 0 then
-            used[cat] = true
-            add("/" .. cat)
-            for _, p in ipairs(list) do
-                add(p.name)
-                add('"' .. p.name .. '"')
-                add("")
-            end
-        end
-    end
-
-    -- Remaining categories
-    local remaining = {}
-    for cat, _ in pairs(categorized) do
-        if not used[cat] then remaining[#remaining + 1] = cat end
-    end
-    table.sort(remaining)
-    for _, cat in ipairs(remaining) do
-        local list = categorized[cat]
-        if list and #list > 0 then
-            add("/" .. cat)
-            for _, p in ipairs(list) do
-                add(p.name)
-                add('"' .. p.name .. '"')
-                add("")
-            end
-        end
-    end
-
-    add("")
-    add(";V DONT REMOVE THIS OR THE PROGRAM WILL NOT WORK V")
-    add("End")
-    return table.concat(lines, "\n")
-end
-
---- Extract plugin names already present in menuconfig.ini.
----@return table<string, boolean>  Set of known plugin names (lowercased)
-local function getExistingPluginNames()
-    local existing = {}
-    local menuLines = {}
-    local ok = pcall(function() fileToTable(GetDataPath(MenuConfigFile), menuLines) end)
-    if not ok then return existing end
-
-    for _, line in ipairs(menuLines) do
-        if type(line) ~= "string" then goto continue end
-        -- Skip comments, categories, separators, control lines
-        if line:match("^%s*;") or line:match("^%s*$") or line:match("^/")
-           or line:match("^%.%.") or line:match("^%-%-") or line:match("^End")
-           or line:match('^"') then
-            goto continue
-        end
-        -- This should be a plugin display name
-        local trimmed = line:match("^%s*(.-)%s*$")
-        if trimmed and trimmed ~= "" then
-            existing[trimmed:lower()] = true
-        end
-        ::continue::
-    end
-    return existing
-end
-
---- Append new plugins to existing menuconfig.ini (before the End marker).
---- Only adds plugins not already present. Groups by category.
----@param newPlugins table<string, table>  { [name] = { category, format } }
----@return number|nil count Count of plugins actually appended, or nil on persistence failure
----@return string|nil errorMessage
-function scanner.appendToMenuconfig(newPlugins)
-    local existing = getExistingPluginNames()
-
-    -- Filter out plugins already in menuconfig
-    local toAdd = {}
-    for name, info in pairs(newPlugins) do
-        if not existing[name:lower()] then
-            toAdd[name] = info
-        end
-    end
-
-    -- Count
-    local count = 0
-    for _ in pairs(toAdd) do count = count + 1 end
-    if count == 0 then return 0 end
-
-    -- Read current menuconfig.ini
-    local menuLines = {}
-    local readCallOK, readResult = pcall(fileToTable, GetDataPath(MenuConfigFile), menuLines)
-    if not readCallOK or readResult ~= true then
-        return nil, "menuconfig read failed"
-    end
-
-    -- Find the "End" marker line index
-    local endIdx = nil
-    for i = #menuLines, 1, -1 do
-        if menuLines[i] and menuLines[i]:find("^End") then
-            endIdx = i
-            break
-        end
-    end
-    if not endIdx then
-        return nil, "menuconfig End marker missing"
-    end
-
-    -- Build insertion lines grouped by category
-    local categorized = groupByCategory(toAdd)
-    local insertLines = {}
-    local function add(line) insertLines[#insertLines + 1] = line end
-
-    add("")
-    add("; ── New plugins detected " .. os.date("%Y-%m-%d %H:%M") .. " ──")
-
-    for _, cat in ipairs(CATEGORY_ORDER) do
-        local list = categorized[cat]
-        if list and #list > 0 then
-            add("/" .. cat)
-            for _, p in ipairs(list) do
-                add(p.name)
-                add('"' .. p.name .. '"')
-                add("")
-            end
-        end
-    end
-    -- Remaining categories
-    local remaining = {}
-    for cat, _ in pairs(categorized) do
-        local found = false
-        for _, c in ipairs(CATEGORY_ORDER) do
-            if c == cat then found = true; break end
-        end
-        if not found then remaining[#remaining + 1] = cat end
-    end
-    table.sort(remaining)
-    for _, cat in ipairs(remaining) do
-        local list = categorized[cat]
-        if list and #list > 0 then
-            add("/" .. cat)
-            for _, p in ipairs(list) do
-                add(p.name)
-                add('"' .. p.name .. '"')
-                add("")
-            end
-        end
-    end
-
-    add("/nocategory")
-
-    -- Insert before End marker
-    for i = #insertLines, 1, -1 do
-        table.insert(menuLines, endIdx, insertLines[i])
-    end
-
-    local writeCallOK, persisted = pcall(tableToFile, GetDataPath(MenuConfigFile), menuLines)
-    if not writeCallOK or persisted ~= true then
-        return nil, "menuconfig write failed"
-    end
-    return count
-end
-
---- Back up and atomically replace menuconfig.ini with a generated configuration.
----@param plugins table<string, table>
----@param timestamp number|nil
----@return boolean ok
----@return string|nil errorMessage
----@return string|nil backupFilename
-function scanner.saveGeneratedMenuconfig(plugins, timestamp)
-    local path = GetDataPath(MenuConfigFile)
-    local backupFilename = nil
-    local backupTimestamp = math.floor(tonumber(timestamp) or hs.timer.secondsSinceEpoch())
-    local hasExistingFile = type(ioIsFilePresent) == "function" and ioIsFilePresent(path)
-
-    if hasExistingFile then
-        backupFilename = string.format("menuconfig_%d.ini", backupTimestamp)
-        local backupPath = GetDataPath(backupFilename)
-        if type(ShellCopy) ~= "function" or ShellCopy(path, backupPath) ~= true then
-            return false, "menuconfig backup failed"
-        end
-    end
-
-    local content = scanner.generateMenuconfig(plugins)
-    local lines = {}
-    for line in (content .. "\n"):gmatch("(.-)\n") do
-        lines[#lines + 1] = line
-    end
-    local writeCallOK, persisted = pcall(tableToFile, path, lines)
-    if not writeCallOK or persisted ~= true then
-        return false, "menuconfig write failed"
-    end
-
-    return true, nil, backupFilename
+    local added, removed = computeDiff(cache, current)
+    return added, removed, current, updateCache(current)
 end
 
 -- ═══════════════════════════════════════════════════════════════════════
@@ -784,6 +546,14 @@ end
 ---@param added table
 ---@param removed table
 ---@param all table
+local function applySavedMenu(message)
+    local ok, applied, reason = pcall(reloadLES)
+    if ok and applied ~= false then return HSMakeAlert(programName, message, true) end
+    local detail = reason == "startup" and localized("startup_preferences_failed", "自動起動を設定できませんでした。")
+        or localized("menuconfig_partial_success", "ファイルは保存しましたが、ライブメニューへの反映に失敗しました。LES を再読み込みしてください。")
+    HSMakeAlert(programName, message .. "\n" .. detail, true, "warning")
+end
+
 local function presentPluginScanResults(hasCache, added, removed, all)
     local addedCount = 0
     for _ in pairs(added) do addedCount = addedCount + 1 end
@@ -820,20 +590,26 @@ local function presentPluginScanResults(hasCache, added, removed, all)
                     true,
                     "warning"
                 )
-                return
+                return false
             end
             local backupMessage = backupFilename and ("\n" .. localizedFormat(
                 "scanner_backup_created", "バックアップ: %s", backupFilename)) or ""
-            HSMakeAlert(
-                programName,
-                localizedFormat(
-                    "scanner_menuconfig_generated",
-                    "menuconfig.ini を生成しました（%d プラグイン）%s",
-                    totalCount, backupMessage
-                ),
-                true
-            )
-            reloadLES()
+            if backupFilename then
+                local ok, count = pcall(require("util.retention").reviewCount, _ENV, timestamp)
+                if not ok then
+                    print("[LES][scanner] backup inspection failed")
+                elseif count > 0 then
+                    local english = localized("locale_code", "ja") == "en"
+                    local hint = english and "%d old backups to review in ~/.les (over 30 days, excluding newest 10). No files deleted."
+                        or "~/.les に30日を超えた退避が%d件あります（最新10件を除く）。自動削除はしません。"
+                    backupMessage = backupMessage .. "\n" .. string.format(hint, count)
+                end
+            end
+            applySavedMenu(localizedFormat(
+                "scanner_menuconfig_generated",
+                "menuconfig.ini を生成しました（%d プラグイン）%s",
+                totalCount, backupMessage
+            ))
         end
         return
     end
@@ -888,16 +664,13 @@ local function presentPluginScanResults(hasCache, added, removed, all)
                 true,
                 "warning"
             )
+            return false
         elseif appended > 0 then
-            HSMakeAlert(
-                programName,
-                localizedFormat(
-                    "scanner_plugins_appended",
-                    "%d 個のプラグインを menuconfig.ini に追加しました。",
-                    appended),
-                true
-            )
-            reloadLES()
+            applySavedMenu(localizedFormat(
+                "scanner_plugins_appended",
+                "%d 個のプラグインを menuconfig.ini に追加しました。",
+                appended
+            ))
         else
             HSMakeAlert(
                 programName,
@@ -940,28 +713,29 @@ function scanner.scanAndPrompt()
                 hs.timer.doAfter(0.08, function()
                     local ok2, err2 = pcall(function()
                         setScanProgress(44, localized("scanner_detecting_vst3", "VST3 バンドルを検出中…"))
-                        local vst3Plugins = scanner.scanVST3()
-                        hs.timer.doAfter(0.08, function()
+                        local started, vst3StartError = scanner.scanVST3Async(function(vst3Plugins, vst3Error)
+                            if vst3Error then
+                                scanInProgress = false
+                                closeScanProgress()
+                                HSMakeAlert(programName, localizedFormat(
+                                    "scanner_vst3_error", "VST3 スキャンでエラー:\n%s", vst3Error),
+                                    true, "critical")
+                                return
+                            end
                             local ok3, err3 = pcall(function()
                                 setScanProgress(78, localized("scanner_updating_cache", "統合とキャッシュを更新…"))
                                 local merged = mergePluginLists(auPlugins, vst3Plugins)
-                                local added, removed, _, cacheError = computeDiffAndUpdateCache(cache, merged)
-                                if cacheError then
-                                    scanInProgress = false
-                                    closeScanProgress()
-                                    HSMakeAlert(
-                                        programName,
-                                        localized("scanner_cache_save_failed",
-                                            "Plugin cache could not be saved. Check folder permissions and free space."),
-                                        true,
-                                        "warning"
-                                    )
-                                    return
-                                end
+                                local added, removed = computeDiff(cache, merged)
                                 setScanProgress(100, localized("scanner_complete", "完了"))
-                                scanInProgress = false
                                 closeScanProgress()
-                                presentPluginScanResults(hasCache, added, removed, merged)
+                                -- Keep the previous baseline if the user asked to save and it failed.
+                                local accepted = presentPluginScanResults(hasCache, added, removed, merged)
+                                if accepted ~= false and updateCache(merged) then
+                                    HSMakeAlert(programName, localized("scanner_cache_save_failed",
+                                        "Plugin cache could not be saved. Check folder permissions and free space."),
+                                        true, "warning")
+                                end
+                                scanInProgress = false
                             end)
                             if not ok3 then
                                 scanInProgress = false
@@ -971,6 +745,7 @@ function scanner.scanAndPrompt()
                                     true, "critical")
                             end
                         end)
+                        if not started then error(vst3StartError) end
                     end)
                     if not ok2 then
                         scanInProgress = false

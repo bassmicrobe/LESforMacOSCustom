@@ -10,20 +10,28 @@
 --  Integrity checks  --
 ------------------------
 
--- these functions check the if the files nescesary for the script to function; exist.
--- hammerspoon completely spaces out of they don't.
--- I declare them up here because it fits the theme of this section of the script.
-
-function testmenuconfig()
-    local var = ioIsFilePresent(GetDataPath("menuconfig.ini"))
-
-    if var == false then
-        if HSMakeQuery(programName, L("menuconfig_missing"), "critical") == true then
-            ShellCopy(strJoinPaths(BundleResourcePath, MenuConfigFile), ScriptUserPath .. PATH_DELIMITER)
-        else
-            os.exit()
+-- Distinguish ENOENT from permission errors. Only fresh setup may install
+-- the bundled default without asking; an existing menu is never reset here.
+function testmenuconfig(firstRun)
+    local path = GetDataPath(MenuConfigFile)
+    local attrs = hs.fs.symlinkAttributes(path)
+    if not attrs or attrs.mode == "file" then
+        local file, _, err = io.open(path, "r")
+        if file then
+            if file:close() then return true end
+        elseif err == 2 and not attrs then
+            if not firstRun and not HSMakeQuery(programName, L("menuconfig_missing"), "critical") then
+                return false
+            end
+            if not hs.fs.symlinkAttributes(path) and ShellCopy(GetBundleAssetsPath(MenuConfigFile), path) then
+                return true
+            end
+            if not firstRun then HSMakeAlert(programName, L("scanner_menuconfig_save_failed"), true, "warning") end
+            return false
         end
     end
+    if not firstRun then HSMakeAlert(programName, L("menuconfig_read_failed"), true, "warning") end
+    return false
 end
 
 -- this is what happens when you hit "readme" in the default plugin menu.
@@ -37,414 +45,53 @@ end
 --  digesting the menuconfig file  --
 -------------------------------------
 
--- Direct helped make me recreate the original AHK menu file parser in lua before I got started on the project.
--- While it's the first part of the program we made, it's the last thing that worked.
--- This part of the code will always be difficult to comprehend for me, so I figure it's basically impossible to understand you.
--- Turn back while you still can.
-
--- notice how I'm just declaring function; it's executed later when I run reloadLES().
-
+-- Share the editor's grammar: category paths, not global display names, define
+-- ownership. Assemble a fresh tree before replacing a working live menu.
 function buildPluginMenu()
-
-    -- Use the canonical absolute path (under ~/.les). The old bare relative
-    -- "menuconfig.ini" resolved against the process CWD, which for a bundled
-    -- Hammerspoon app is "/", leaving the plugin menu empty even though the
-    -- file exists. This matches testmenuconfig() / the GUI / the scanner.
     local file = io.open(GetDataPath("menuconfig.ini"), "r")
-    if file == nil then
-        print("buildPluginMenu(): menuconfig.ini not found")
-        return
+    if not file then
+        print("buildPluginMenu(): menuconfig.ini cannot be opened")
+        return false
     end
-
-    -- Read all lines at once (faster than per-line table.insert)
-    local arr = {}
-    local arrLen = 0
-    for line in file:lines() do
-        arrLen = arrLen + 1
-        arr[arrLen] = line
+    local input <close> = file
+    local source = input:read("*a")
+    if not input:close() or not source or not utf8.len(source) then return false end
+    local format = require("util.menuconfigformat")
+    local normalized = source:gsub("“", '"'):gsub("”", '"')
+    local parsed = format.parse(normalized)
+    if not parsed then
+        print("buildPluginMenu(): check category depths and name/query pairs")
+        return false
     end
-    file:close()
-
-    -- getCat("menu") uses this global; nothing else initializes it before inserts.
-    menu = menu or {}
-
-    if pluginArray ~= nil then
-        local delcount = #pluginArray
-        for i = 1, delcount do
-            pluginArray[i] = nil
-        end
+    local root, registry, history, diagnostics = {}, {}, {}, {}
+    local stack = {[0] = {entries = root, label = ""}}
+    local function record(depth, label, first, second)
+        local prefix = depth .. ", " .. label .. ", "
+        diagnostics[#diagnostics + 1] = prefix .. first
+        diagnostics[#diagnostics + 1] = prefix .. second
     end
-    if menu ~= nil then
-        local delcount = #menu
-        for i = 1, delcount do
-            menu[i] = nil
+    format.walk(parsed, parsed.layout, function(kind, value, depth, raw)
+        if kind == "open" then
+            local parent, entries = stack[depth - 1].entries, {}
+            local label = string.rep("/", depth) .. value.name
+            stack[depth] = {entries = entries, label = label}
+            parent[#parent + 1] = {title = value.name, menu = entries}
+            registry[value.name] = entries
+            history[#history + 1] = value.name
+            record(depth, label, "❗️", "❗️")
+        elseif kind == "separator" then
+            local entries = stack[depth].entries
+            entries[#entries + 1] = {title = "-"}
+            record(depth, stack[depth].label, "--", "--")
+        elseif kind == "row" then
+            local entries = stack[depth].entries
+            entries[#entries + 1] = {title = value.name, fn = function() loadPlugin(raw) end}
+            record(depth, stack[depth].label, value.name, raw)
         end
-    end
-
-    -- Reverses the Array in-place
-    local j, k = 1, arrLen
-    while j < k do
-        arr[j], arr[k] = arr[k], arr[j]
-        j = j + 1
-        k = k - 1
-    end
-
-    local readmevar = false
-
-    -- Cache frequently used functions as locals for hot loop
-    local sfind = string.find
-    local ssub = string.sub
-    local sgsub = string.gsub
-    local slen = string.len
-    local smatch = string.match
-    local tinsert = table.insert
-    local tremove = table.remove
-
-    for i = arrLen, 1, -1
-    do
-        arr[i] = sgsub(arr[i], "\xe2\x80\x9c", "\"")  -- left curly double-quote U+201C
-        arr[i] = sgsub(arr[i], "\xe2\x80\x9d", "\"")  -- right curly double-quote U+201D
-        if arr[i] == "\xe2\x80\x94\r" or arr[i] == "-\n" or arr[i] == "-\r" or arr[i] == "\xe2\x80\x94" then
-            arr[i] = "--"
-            tinsert(arr, i, "--")
-        elseif slen(arr[i]) < 2 and not smatch(arr[i], "%w") then
-            tremove(arr, i)
-        elseif arr[i] == nil then
-            tremove(arr, i)
-        elseif sfind(arr[i], ";") == 1 then
-            tremove(arr, i)
-        elseif smatch(arr[i], "Readme") or smatch(arr[i], "readme") then
-            readmevar = true
-            tremove(arr, i)
-        elseif sfind(arr[i], "%-%-") == 1 then
-            tinsert(arr, i, "--")
-        elseif sfind(arr[i], "End") then
-            tremove(arr, i)
-        elseif sfind(arr[i], "") then
-        end
-    end
-
-    local subfolderval = 0
-    local subfoldername = ""
-    local subfolderuponelevel = ""
-    local subfolderhistory = {}
-    pluginArray = {}
-
-    -- Dedicated table for plugin category menus (avoids polluting _G with
-    -- arbitrary category names like "EQ", "Reverb" that could shadow globals)
-    _G._pluginCategories = _G._pluginCategories or {}
-    local cats = _G._pluginCategories
-
-    -- Pre-allocate pluginArray capacity hint (reduces table resizing)
-    local pluginIdx = 0
-
-    for i = #arr, 1, -1 do
-        local line = arr[i]
-        local firstChar = ssub(line, 1, 1)
-        local firstTwo = ssub(line, 1, 2)
-
-        if sfind(firstChar, "/") and not sfind(firstTwo, "//") and
-            not sfind(line, "nocategory") then
-            subfoldername = sgsub(line, '', '')
-            tinsert(subfolderhistory, subfoldername)
-            subfolderval = 1
-            local entry = subfolderval .. ", " .. subfoldername .. ", " .. "❗️"
-            pluginIdx = pluginIdx + 1
-            pluginArray[pluginIdx] = entry
-            pluginIdx = pluginIdx + 1
-            pluginArray[pluginIdx] = entry
-            tremove(arr, i)
-        elseif sfind(firstTwo, "//") then
-            tinsert(subfolderhistory, subfoldername)
-            subfoldername = sgsub(line, '', '')
-            local _, count = sgsub(line, "%/", "")
-            subfolderval = count
-            local entry = subfolderval .. ", " .. subfoldername .. ", " .. "❗️"
-            pluginIdx = pluginIdx + 1
-            pluginArray[pluginIdx] = entry
-            pluginIdx = pluginIdx + 1
-            pluginArray[pluginIdx] = entry
-            tremove(arr, i)
-        elseif sfind(firstTwo, "%.%.") then
-            subfoldername = subfolderhistory[subfolderval]
-            -- Floor at 0: more ".." pops than depth must not drive the level
-            -- negative (which would later yield sub(1,1)="-" -> tonumber=nil and
-            -- abort the whole menu build on a nil comparison).
-            subfolderval = math.max(0, subfolderval - 1)
-        elseif sfind(line, "/nocategory") then
-            subfolderval = 0
-            tremove(arr, i)
-        else
-            pluginIdx = pluginIdx + 1
-            pluginArray[pluginIdx] = subfolderval .. ", " .. subfoldername .. ", " .. line
-        end
-    end
-
-    -- Split function with cached locals
-    local sgmatch = string.gmatch
-    local function mysplit(inputstr)
-        if inputstr == nil then return end
-        local t = {}
-        local idx = 1
-        for str in sgmatch(inputstr, "([^,]+)") do
-            t[idx] = str
-            idx = idx + 1
-        end
-        return t
-    end
-
-    local function RemoveSlashes(str, scope)
-        local newstring = str:gsub("^%s*(.-)%s*$", "%1")
-        newstring = ssub(newstring, scope + 1)
-        return newstring
-    end
-
-    --- Resolve a category name to its menu table in the dedicated registry.
-    --- "menu" is a special name that maps to the global `menu` table.
-    ---@param name string
-    ---@return table
-    local function getCat(name)
-        if name == "menu" then return menu end
-        return cats[name]
-    end
-
-    --- Set a category menu table in the dedicated registry.
-    ---@param name string
-    ---@param tbl table
-    local function setCat(name, tbl)
-        if name == "menu" then
-            -- "menu" is always the global `menu` table
-            return
-        end
-        cats[name] = tbl
-    end
-
-    --- Ensure a category exists (create empty table if nil).
-    ---@param name string
-    local function ensureCat(name)
-        if name == "menu" then
-            if menu == nil then menu = {} end
-            return
-        end
-        if cats[name] == nil then cats[name] = {} end
-    end
-
-    local lastLevel = 0
-    local level = 0
-    local lastcatagoryName = "menu"
-    local scopes = {}
-    local categorycount = nil
-    local categoryhistory = {}
-
-    for i = 1, #pluginArray, 2 do
-        if pluginArray[i] == nil then
-            table.remove(pluginArray, i)
-            goto pls
-        end
-        if pluginArray[i + 1] == nil then
-            table.remove(pluginArray, (i + 1))
-            goto pls
-        end
-
-        local level = tonumber(string.sub(pluginArray[i], 1, 1))
-        if level == nil then goto pls end  -- malformed/over-popped entry; skip rather than crash on a nil comparison
-
-        local thisIndex = mysplit(pluginArray[i])
-        local nextIndex = mysplit(pluginArray[i + 1])
-        local categoryName = RemoveSlashes(thisIndex[2], level)
-        -- Never let a category alias the global root ("menu") — that would build
-        -- a self-referential menu table (infinite recursion when traversed) —
-        -- and never leave an empty bucket name.
-        categoryName = categoryName:gsub("^%s*(.-)%s*$", "%1")
-        if categoryName == "" or categoryName == "menu" then
-            categoryName = "_cat_" .. i
-        end
-
-        -- RUNS RIGHT AT THE START IF A PLUGIN IS INSERTED FIRST IN THE MENU
-        if i == 1 and level == 0 then
-            ensureCat(lastcatagoryName)
-
-            if string.find(string.sub(pluginArray[i], 1, 2), "%-%-") or
-                string.find(string.sub(pluginArray[i], 1, 2), "\xe2\x80\x94") then
-                table.insert(getCat(lastcatagoryName), {title = "-"})
-            else
-                table.insert(getCat(lastcatagoryName), {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                }) -- inserts the first plugin
-            end
-            -- RUNS RIGHT AT THE START IF A FOLDER IS INSERTED FIRST IN THE MENU
-        elseif i == 1 and level == 1 then
-            ensureCat(lastcatagoryName)
-            if string.find(nextIndex[3], "❗️") then
-                setCat(categoryName, {}) -- don't insert the !
-            else
-                setCat(categoryName, {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                })
-            end
-
-            if string.find(string.sub(pluginArray[i], 1, 2), "%-%-") or
-                string.find(string.sub(pluginArray[i], 1, 2), "-") then
-                table.insert(getCat(lastcatagoryName), {title = "-"})
-            else
-                table.insert(getCat(lastcatagoryName), {title = categoryName, menu = getCat(categoryName)})
-            end
-            -- scopes is maintained uniformly at the end of the loop (see below)
-            -- THIS IS IF WE GO BACK TO THE ROOT FOLDER AFTER BEING IN A SUBFOLDER
-        elseif level == 0 then
-            if string.find(string.sub(thisIndex[3], 1, 4), "%-%-") or
-                string.find(string.sub(thisIndex[3], 1, 4), "%\xe2\x80\x94") then
-                table.insert(menu, {title = "-"})
-            else
-                table.insert(menu, {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                }) -- inserts the first plugin
-            end
-
-            -- Up scope
-        elseif level > lastLevel then
-            ensureCat(lastcatagoryName)
-
-            if string.find(nextIndex[3], "❗️") then
-                setCat(categoryName, {})
-            else
-                setCat(categoryName, {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                })
-            end
-
-            if string.find(string.sub(pluginArray[i], 1, 2), "%-%-") or
-                string.find(string.sub(pluginArray[i], 1, 2), "\xe2\x80\x94") then
-                table.insert(getCat(lastcatagoryName), {title = "-"})
-            else
-                table.insert(getCat(lastcatagoryName), {title = categoryName, menu = getCat(categoryName)}) -- Inserts the new menu
-            end
-            -- scopes is maintained uniformly at the end of the loop (see below)
-
-            -- Same scope
-        elseif level == lastLevel and categoryName == lastcatagoryName then
-            if string.find(pluginArray[i], "%-%-") or string.find(pluginArray[i], "\xe2\x80\x94") then
-                table.insert(getCat(categoryName), {title = "-"})
-            else
-                table.insert(getCat(categoryName), {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                }) -- inserts plugin
-            end
-
-            -- Same scope new folder
-        elseif level == lastLevel and categoryName ~= lastcatagoryName then
-            ensureCat(categoryName)
-
-            -- A new sibling folder at the same depth: its parent is the category
-            -- open ONE LEVEL UP (scopes[level-1]), not scopes[level]. The old code
-            -- read scopes[level] and table.remove'd, which after a deep-then-shallow
-            -- excursion resolved the wrong parent (issue #11). Fall back to the
-            -- previous category, then the root.
-            local parentName = (level <= 1) and "menu" or (scopes[level - 1] or lastcatagoryName or "menu")
-            ensureCat(parentName)
-            local parentCat = getCat(parentName)
-            if parentCat ~= nil then
-                if string.find(string.sub(pluginArray[i], 1, 2), "%-%-") or
-                    string.find(string.sub(pluginArray[i], 1, 2), "\xe2\x80\x94") then
-                    table.insert(parentCat, {title = "-"})
-                else
-                    table.insert(parentCat, {title = categoryName, menu = getCat(categoryName)}) -- Inserts the new menu
-                end
-            end
-
-            -- Down scope with new folder
-        elseif level < lastLevel and categoryName ~= lastcatagoryName then
-            if getCat(categoryName) == nil then
-                setCat(categoryName, {})
-                -- Parent is the category open one level up.
-                local parentName = (level <= 1) and "menu" or (scopes[level - 1] or "menu")
-                ensureCat(parentName)
-                table.insert(getCat(parentName), {title = categoryName, menu = getCat(categoryName)}) -- Inserts the new menu
-            end
-
-            if string.find(string.sub(pluginArray[i], 1, 2), "%-%-") or
-                string.find(string.sub(pluginArray[i], 1, 2), "\xe2\x80\x94") then
-                table.insert(getCat(categoryName), {title = "-"})
-            elseif not string.find(nextIndex[3], "❗️") then
-                -- A "❗️" row marks a folder (its sub-menu is created above); only
-                -- insert a real plugin entry, never a blank {} (which rendered as
-                -- an empty menu item).
-                table.insert(getCat(categoryName), {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                }) -- inserts plugin
-            end
-
-            -- Down scope
-        elseif level < lastLevel and categoryName == lastcatagoryName then
-            ensureCat(categoryName)
-            if string.find(string.sub(pluginArray[i], 1, 2), "%-%-") or
-                string.find(string.sub(pluginArray[i], 1, 2), "\xe2\x80\x94") then
-                table.insert(getCat(categoryName), {title = "-"})
-            else
-                table.insert(getCat(categoryName), {
-                    title = string.sub(thisIndex[3], 2),
-                    fn = function()
-                        loadPlugin(nextIndex[3])
-                    end
-                }) -- inserts plugin
-            end
-        end
-        -- Maintain `scopes` as a clean depth-indexed stack: scopes[d] = the
-        -- category open at depth d, so a later folder resolves its parent
-        -- uniformly as scopes[depth-1]. Replaces the old ad-hoc push/remove that
-        -- corrupted the stack after deep-then-shallow nesting (issue #11).
-        -- (64 is an arbitrary ceiling well above any real menu depth; clearing a
-        -- fixed range avoids the unreliable # operator on a table with holes.)
-        if level == 0 then
-            for k = 1, 64 do scopes[k] = nil end
-        else
-            scopes[level] = categoryName
-            for k = level + 1, 64 do scopes[k] = nil end
-        end
-
-        lastLevel = level
-        -- this conditional basically checks if we are 'home' and if we are
-        -- then we last category = menu.
-        if categorycount == nil then
-            categorycount = 0 -- 0 because the count is increased to 1 by the first item causing the first entry to be nil (it's a stupid workaround)
-            categoryhistory = {}
-        end
-
-        if lastLevel == 0 then
-            lastcatagoryName = "menu"
-        else
-            if lastcatagoryName ~= nil then -- this part of the code keeps track of all the subfolder names, so they can be cleared later; preventing double entires on reloadLES()
-                if lastcatagoryName ~= categoryName then
-                    categorycount = (categorycount + 1)
-                end
-            end
-            lastcatagoryName = categoryName
-            _G.categoryhistory_list = _G.categoryhistory_list or {}
-            _G.categoryhistory_list[categorycount] = lastcatagoryName
-        end
-
-        ::pls::
-    end
-
-    if readmevar == true then
+    end)
+    menu, pluginArray = root, diagnostics
+    _G._pluginCategories, _G.categoryhistory_list = registry, history
+    if parsed.hasReadme then
         table.insert(menu, {
             title = L("plugin_readme"),
             fn = function()
@@ -452,6 +99,7 @@ function buildPluginMenu()
             end
         })
     end
+    return true
 end
 
 function clearcategories()
@@ -529,9 +177,9 @@ local function ensureUserTrayIconMirror()
     if not ioIsFilePresent(srcPath) then
         return
     end
-    ShellCreateDirectory(ScriptUserResourcesPath)
-    ShellCopy(srcPath, destPath)
-    print("[LES] installed tray icon copy at " .. destPath .. " (rebuild app still recommended)")
+    if not ShellCreateDirectory(ScriptUserResourcesPath) or not ShellCopy(srcPath, destPath) then
+        print("[LES] could not install the local tray icon; using the bundled fallback")
+    end
 end
 
 --- Apply PNG template icon or text "LES" to the main status item (never leave both unset).
@@ -567,21 +215,18 @@ function applyLesMainMenubarAppearance(item)
 end
 
 function buildMenuBar() -- this function makes the menu bar happen, the one that pops up when you click the icon in the top right.
-    if LESmenubar ~= nil then
-        LESmenubar:delete()
-    end -- this is me trying to clear it properly, but as experience has shown; hammerspoon doesn't properly garbage collect these well so I'm not sure if it even matters.
     ensureUserTrayIconMirror()
-    LESmenubar = hs.menubar.new()
+    LESmenubar = LESmenubar or hs.menubar.new()
     if LESmenubar == nil then
         print("[LES] buildMenuBar: hs.menubar.new() returned nil (status item limit?). Quit Hammerspoon fully and retry.")
-        return
+        return false
     end
-    applyLesMainMenubarAppearance(LESmenubar)
-    local okMenu, errMenu = pcall(function()
-        LESmenubar:setMenu(getMenuBar(_G.enabledebug == 1, _G.stricttimevar))
+    local okMenu, installed = pcall(function()
+        return LESmenubar:setMenu(getMenuBar(_G.enabledebug == 1, _G.stricttimevar))
     end)
-    if not okMenu then
-        print("[LES] buildMenuBar: setMenu failed: " .. tostring(errMenu))
+    if not okMenu or not installed then
+        print("[LES] buildMenuBar: setMenu failed")
+        return false
     end
     applyLesMainMenubarAppearance(LESmenubar)
     -- Re-assert a non-default menubar state (e.g. paused) after a rebuild;
@@ -589,29 +234,31 @@ function buildMenuBar() -- this function makes the menu bar happen, the one that
     if _G.lesMenubarState == "paused" and type(updateMenuBarState) == "function" then
         updateMenuBarState("paused")
     end
+    return true
+end
+
+local function createPopup(entries, title)
+    local item = hs.menubar.new(false)
+    if not item then return nil end
+    local ok, installed = pcall(function()
+        return item:setMenu(entries) and item:setTitle(title)
+    end)
+    if ok and installed then return item end
+    item:delete()
+    return nil
 end
 
 function rebuildRcMenu()
-    -- This function rebuilds the right click menus inside ableton.
-    -- The right click menu's are actually just menu bar items, but they're invisible.
-    -- Both the pianomenu and the plugin menu are (re)loaded.
-    if pluginMenu ~= nil then
-        pluginMenu:delete()
+    -- Do not publish only half a pair when a live editor refresh fails.
+    local plugin = createPopup(menu, "LES")
+    if not plugin then return false end
+    local piano = createPopup(ShiftDoubleRightClickMenu, "Piano")
+    if not piano then
+        plugin:delete()
+        return false
     end
-    pluginMenu = hs.menubar.new()
-    if pluginMenu ~= nil then  -- nil when the status-item limit is hit
-        pluginMenu:setMenu(menu)
-        pluginMenu:setTitle("LES")
-        pluginMenu:removeFromMenuBar()
-    end
-
-    if pianoMenu ~= nil then
-        pianoMenu:delete()
-    end
-    pianoMenu = hs.menubar.new()
-    if pianoMenu ~= nil then
-        pianoMenu:setMenu(ShiftDoubleRightClickMenu)
-        pianoMenu:setTitle("Piano")
-        pianoMenu:removeFromMenuBar()
-    end
+    if pluginMenu then pluginMenu:delete() end
+    if pianoMenu then pianoMenu:delete() end
+    pluginMenu, pianoMenu = plugin, piano
+    return true
 end

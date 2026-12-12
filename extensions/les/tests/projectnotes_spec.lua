@@ -61,6 +61,77 @@ end
 describe("project notes storage", function()
     before_each(clearNotes)
 
+    it("keeps the original bytes before normalizing a partly damaged array",function()
+        local path = TEST_DIR .. "/notes/" .. require("util.storagekey").forProject("fixture") .. ".json"
+        local original = '[{"timestamp":42,"body":"keep"},{"body":"missing time"}]'
+        local f = assert(io.open(path,"w"))
+        assert(f:write(original))
+        assert(f:close())
+        local oldSecure, oldFs = rawget(_G,"SetSecureFileMode"), hsGlobal.fs
+        rawset(_G,"SetSecureFileMode",function() return false end)
+        hsGlobal.fs = {symlinkAttributes=lfs.symlinkattributes, lock=lfs.lock}
+        local denied = projectnotes.addNote("fixture","new")
+        rawset(_G,"SetSecureFileMode",function() return true end)
+        local saved = projectnotes.addNote("fixture","new")
+        rawset(_G,"SetSecureFileMode",oldSecure)
+        hsGlobal.fs = oldFs
+        assert.is_false(denied)
+        assert.is_true(saved)
+        local backup = assert(io.open(path .. ".quarantine","r"))
+        assert.are.equal(original,backup:read("*a"))
+        assert(backup:close())
+        local notes = projectnotes.load("fixture")
+        assert.are.equal(2,#notes)
+        assert.are.equal("keep",notes[1].body)
+        assert.are.equal("new",notes[2].body)
+    end)
+
+    it("isolates same-name sets and imports only explicitly selected legacy data",function()
+        local a = {name="fixture",id="set_"..string.rep("a",64),inherit=true}
+        local b = {name="fixture",id="set_"..string.rep("b",64),inherit=false}
+        assert.is_true(projectnotes.addNote("fixture","original"))
+        assert.is_true(projectnotes.addNote(a,"first"))
+        assert.is_true(projectnotes.addNote(b,"second"))
+        assert.are.equal("original",projectnotes.load(a)[1].body)
+        assert.are.equal("first",projectnotes.load(a)[2].body)
+        assert.are.equal("second",projectnotes.load(b)[1].body)
+        assert.are.equal(1,#projectnotes.load("fixture"))
+    end)
+
+    it("does not shadow an unexpected project object with new notes", function()
+        local path = TEST_DIR .. "/notes/fixture.json"
+        local file = assert(io.open(path, "w"))
+        assert(file:write('{"timestamp":1,"body":"keep"}'))
+        assert(file:close())
+        assert.is_false(projectnotes.addNote("fixture", "new note"))
+        for name in lfs.dir(TEST_DIR .. "/notes") do
+            assert.is_true(name == "." or name == ".." or name == "fixture.json")
+        end
+    end)
+
+    it("does not overwrite damaged JSON when a new note is added", function()
+        local path = TEST_DIR .. "/notes/fixture.json"
+        local file = assert(io.open(path, "w"))
+        assert(file:write("{damaged"))
+        assert(file:close())
+        assert.is_false(projectnotes.addNote("fixture", "new note"))
+        local stored = assert(io.open(path, "r"))
+        assert.are.equal("{damaged", stored:read("*a"))
+        assert(stored:close())
+        local entries = 0
+        for name in lfs.dir(TEST_DIR .. "/notes") do
+            if name ~= "." and name ~= ".." then entries = entries + 1 end
+        end
+        assert.are.equal(1, entries)
+    end)
+
+    it("ignores non-finite and unrepresentable note timestamps", function()
+        local file = assert(io.open(TEST_DIR .. "/notes/fixture.json", "w"))
+        assert(file:write(' [{"timestamp":"1e309","body":"bad"},{"timestamp":"1e30","body":"bad"}] '))
+        assert(file:close())
+        assert.has_no.errors(function() assert.same({}, projectnotes.load("fixture")) end)
+    end)
+
     it("assigns stable legacy ids while sanitizing records", function()
         local legacy = TEST_DIR .. "/notes/fixture.json"
         local file = assert(io.open(legacy, "wb"))

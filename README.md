@@ -44,14 +44,14 @@ Ableton Live が前面にあるときだけショートカットが有効にな�
 
 | 項目 | 要件 |
 |------|------|
-| macOS | 12 (Monterey) 〜 27（27.2で起動確認） |
-| Ableton Live | 9 〜 12（実機確認: Live 12 Suite 12.4.7） |
+| macOS | 12 (Monterey) 〜 27 |
+| Ableton Live | 9 〜 12 |
 
-このMacではmacOS 27.2とLive 12 Suite 12.4.7でLESの起動とLiveの検出を確認しています。Live 9〜11の実機検証は行っていません。
+起動時の互換性チェック範囲です。v1.0.2 では macOS 27.2 と Live 12 Suite 12.4.7 で起動・Live の検出を確認しています。すべての組み合わせでの動作確認を意味しません。
 
 ### インストール
 
-1. [最新リリース](https://github.com/bassmicrobe/LESforMacOSCustom/releases/latest) から、バージョン番号を含む `LiveEnhancementSuiteCustom-…-universal.dmg` をダウンロードする（ZIP版も利用可能）
+1. [最新リリース](https://github.com/bassmicrobe/LESforMacOSCustom/releases/latest) でバージョン番号を確認して `.dmg` をダウンロードする（ZIP 版がある場合はそちらも利用可能）
 2. DMG を開き、指示に従ってインストールする
 3. アプリを起動し、**システム設定 → プライバシーとセキュリティ → アクセシビリティ** で許可する
 
@@ -87,7 +87,7 @@ docker run --rm les-test
 
 Ableton Live が前面にあるときだけショートカットが有効になります。他のアプリに切り替えると自動で無効化されます。`Cmd+Shift+1` で一時停止／再開できます。
 
-設定は `~/.les/settings.ini` に保存されます（メニューバーの設定 GUI でも変更できます）。OpenAI API キーを含む設定ファイルはパーミッション `600`（所有者のみ読み書き可）で保存されます。
+設定は `~/.les/settings.ini` に保存されます（メニューバーの設定 GUI でも変更できます）。新しい OpenAI API キーは「設定 → AI 設定」で入力し、macOS のキーチェーンで管理します。旧版の平文キーは設定画面で移行を選択してください。読み戻し確認後に設定ファイルから除去します。旧バックアップは書き換えず、旧版に戻すときは再入力が必要です。AI は任意で、送信のたびに対象データと費用の注意を確認できます。詳しくは[移行と送信の手順](docs/USER_MANUAL.md#ai-機能)を参照してください。
 
 ショートカット・設定項目の詳細は [ユーザマニュアル](docs/USER_MANUAL.md) を参照してください。
 

@@ -1,5 +1,6 @@
 #import <Cocoa/Cocoa.h>
 #import "MJAppDelegate.h"
+#import "LESLocalization.h"
 #import "MJConsoleWindowController.h"
 #import "MJPreferencesWindowController.h"
 #import "MJDockIcon.h"
@@ -53,61 +54,29 @@
 #endif
 
 - (BOOL)application:(NSApplication *)theApplication openFile:(NSString *)fileAndPath {
-    NSString *typeOfFile = [[NSWorkspace sharedWorkspace] typeOfFile:fileAndPath error:nil];
-
-    if ([typeOfFile isEqualToString:@"org.les.Live-Enhancement-Suite.spoon"]) {
-        // This is a Spoon, so we will attempt to copy it to the Spoons directory
-        NSError *fileError;
-        BOOL success = NO;
-        BOOL upgrade = NO;
-        NSString *spoonPath = [MJConfigDirAbsolute() stringByAppendingPathComponent:@"Spoons"];
-        NSString *spoonName = [fileAndPath lastPathComponent];
-        NSString *dstSpoonFullPath = [spoonPath stringByAppendingPathComponent:spoonName];
-
-        if ([dstSpoonFullPath isEqualToString:fileAndPath]) {
-            NSLog(@"User double clicked on a Spoon in %@, skipping", MJConfigDirAbsolute());
-            return YES;
-        }
-
-        NSFileManager *fileManager = [NSFileManager defaultManager];
-
-        // Remove any preexisting copy of the Spoon
-        if ([fileManager fileExistsAtPath:dstSpoonFullPath]) {
-            NSLog(@"Spoon already exists at %@, removing the old version", dstSpoonFullPath);
-            upgrade = YES;
-            success = [fileManager removeItemAtPath:dstSpoonFullPath error:&fileError];
-            if (!success) {
-                NSLog(@"Unable to remove existing Spoon (%@):%@", dstSpoonFullPath, fileError);
-                NSAlert *alert = [[NSAlert alloc] init];
-                [alert addButtonWithTitle:@"OK"];
-                [alert setMessageText:@"Error upgrading Spoon"];
-                [alert setInformativeText:[NSString stringWithFormat:@"%@\n\nSource: %@\nDest: %@", fileError.localizedDescription, fileAndPath, spoonPath]];
-                [alert setAlertStyle:NSAlertStyleCritical];
-                [alert runModal];
-                return YES;
-            }
-        }
-
-        success = [[NSFileManager defaultManager] moveItemAtPath:fileAndPath toPath:dstSpoonFullPath error:&fileError];
-        if (!success) {
-            NSLog(@"Unable to move %@ to %@: %@", fileAndPath, spoonPath, fileError);
-            NSAlert *alert = [[NSAlert alloc] init];
-            [alert addButtonWithTitle:@"OK"];
-            [alert setMessageText:@"Error installing Spoon"];
-            [alert setInformativeText:[NSString stringWithFormat:@"%@\n\nSource: %@\nDest: %@", fileError.localizedDescription, fileAndPath, spoonPath]];
-            [alert setAlertStyle:NSAlertStyleCritical];
-            [alert runModal];
-        } else {
-            NSUserNotification *notification = [[NSUserNotification alloc] init];
-            notification.title = [NSString stringWithFormat:@"Spoon %@", upgrade ? @"upgraded" : @"installed"];
-            notification.informativeText = [NSString stringWithFormat:@"%@ is now available%@", spoonName, upgrade ? @", reload your config" : @""];
-            notification.soundName = NSUserNotificationDefaultSoundName;
-            [[NSUserNotificationCenter defaultUserNotificationCenter] deliverNotification:notification];
-        }
-        return YES; // Note that we always return YES here because otherwise macOS tells the user that we can't open Spoons, which is ludicrous
+    if (!fileAndPath.isAbsolutePath) return NO;
+    NSString *fileExtension = fileAndPath.pathExtension;
+    if ([fileExtension.lowercaseString isEqualToString:@"spoon"]) {
+        if (![fileExtension isEqualToString:@"spoon"] ||
+            ![[NSUserDefaults standardUserDefaults] boolForKey:@"LESAllowSpoonInstall"]) return NO;
+        NSAlert *alert = [NSAlert new];
+        alert.messageText = LESLocalized(@"Install or update this Spoon?", @"この Spoon をインストールまたは更新しますか？");
+        alert.informativeText = [NSString stringWithFormat:@"%@\n%@", fileAndPath.lastPathComponent,
+            LESLocalized(@"Only install code you trust. The previous version will be kept in Spoons/.les-backup-…",
+                         @"信頼できるコードのみ導入してください。旧版は Spoons/.les-backup-… に残ります。")];
+        [alert addButtonWithTitle:LESLocalized(@"Cancel", @"キャンセル")];
+        [alert addButtonWithTitle:LESLocalized(@"Install", @"インストール")];
+        if ([alert runModal] != NSAlertSecondButtonReturn) return NO;
+        NSString *directory = [MJConfigDirAbsolute() stringByAppendingPathComponent:@"Spoons"];
+        if (MJInstallSpoon(fileAndPath, directory)) return YES;
+        NSAlert *error = [NSAlert new];
+        error.messageText = LESLocalized(@"Cannot install the Spoon", @"Spoon をインストールできません");
+        error.informativeText = LESLocalized(@"Check init.lua, permissions, links and available space.",
+                                               @"init.lua、権限、リンク、空き容量を確認してください。");
+        [error runModal];
+        return NO;
     }
-
-    NSString *fileExtension = [fileAndPath pathExtension];
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"LESAllowFileOpen"]) return NO;
     NSDictionary *infoDict = [[NSBundle mainBundle] infoDictionary];
     NSArray *supportedExtensions = [infoDict valueForKeyPath:@"CFBundleDocumentTypes.CFBundleTypeExtensions"];
     NSArray *flatSupportedExtensions = [supportedExtensions valueForKeyPath:@"@unionOfArrays.self"];
@@ -137,15 +106,16 @@
     if (CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,0x3A) && CGEventSourceKeyState(kCGEventSourceStateCombinedSessionState,0x37)) {
 
         NSAlert *alert = [[NSAlert alloc] init];
-        NSButton *deleteButton = [alert addButtonWithTitle:@"Delete Preferences"];
+        [alert addButtonWithTitle:LESLocalized(@"Cancel", @"キャンセル")];
+        NSButton *deleteButton = [alert addButtonWithTitle:LESLocalized(@"Delete Preferences", @"環境設定を削除")];
         deleteButton.hasDestructiveAction = YES;
-
-        [alert addButtonWithTitle:@"Cancel"];
-        [alert setMessageText:@"Do you want to delete the preferences?"];
-        [alert setInformativeText:@"Deleting the preferences will reset all Hammerspoon settings (including everything that uses hs.settings) to their defaults. This does not remove anything in ~/.hammerspoon/"];
+        [alert setMessageText:LESLocalized(@"Delete the app preferences?", @"アプリの環境設定を削除しますか？")];
+        [alert setInformativeText:LESLocalized(
+            @"This resets preferences including hs.settings. Files in ~/.les including settings.ini and keys in Keychain are kept.",
+            @"hs.settings を含む環境設定を初期化します。settings.ini などの ~/.les 内のファイルとキーチェーンのキーは残ります。")];
         [alert setAlertStyle:NSAlertStyleWarning];
 
-        if ([alert runModal] == NSAlertFirstButtonReturn) {
+        if ([alert runModal] == NSAlertSecondButtonReturn) {
 
             // Reset Preferences:
             NSDictionary * allObjects;
@@ -202,25 +172,15 @@
 
         // Ensure we have a Spoons directory
         NSString *spoonsPath = [MJConfigDirAbsolute() stringByAppendingPathComponent:@"Spoons"];
-        NSFileManager *fileManager = [NSFileManager defaultManager];
-        BOOL spoonsPathIsDir;
-        BOOL spoonsPathExists = [fileManager fileExistsAtPath:spoonsPath isDirectory:&spoonsPathIsDir];
-
-        NSLog(@"Determined Spoons path will be: %@ (exists: %@, isDir: %@)", spoonsPath, spoonsPathExists ? @"YES" : @"NO", spoonsPathIsDir ? @"YES" : @"NO");
-
-        if (spoonsPathExists && !spoonsPathIsDir) {
-            NSLog(@"ERROR: %@ exists, but is a file", spoonsPath);
-            abort();
-        }
-
-        if (!spoonsPathExists) {
-            NSLog(@"Creating Spoons directory at: %@", spoonsPath);
-            [[NSFileManager defaultManager] createDirectoryAtPath:spoonsPath withIntermediateDirectories:YES attributes:nil error:nil];
+        // Spoons are optional. Preserve a conflicting file and let the rest
+        // of LES start even when this directory cannot be created.
+        if (!MJEnsureDirectoryExists(spoonsPath)) {
+            NSLog(@"Spoons directory unavailable. Check the configuration folder and its permissions.");
         }
     }
 
     // Become the handler for events from macOS Services
-    [NSApp setServicesProvider:self];
+    if ([[NSUserDefaults standardUserDefaults] boolForKey:@"LESAllowServices"]) [NSApp setServicesProvider:self];
 
     MJEnsureDirectoryExists(MJConfigDir());
     [[NSFileManager defaultManager] changeCurrentDirectoryPath:MJConfigDir()];
@@ -257,15 +217,18 @@
 
 // Dragging & Dropping of Text to Dock Item
 -(void) processDockIconDraggedText:(NSPasteboard *)pboard userData:(NSString *)userData error:(NSString **)error {
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"LESAllowServices"]) return;
     NSString *pboardString = [pboard stringForType:NSPasteboardTypeString];
-    textDroppedToDockIcon(pboardString);
+    if (pboardString) textDroppedToDockIcon(pboardString);
 }
 
 // Dragging & Dropping of File to Dock Item
 -(void) processDockIconDraggedFile:(NSPasteboard *)pboard userData:(NSString *)userData error:(NSString **)error {
-    NSArray *filePaths = [pboard propertyListForType:NSFilenamesPboardType];
-    for (NSString *filePath in filePaths) {
-        fileDroppedToDockIcon(filePath);
+    if (![[NSUserDefaults standardUserDefaults] boolForKey:@"LESAllowServices"]) return;
+    NSArray<NSURL *> *files = [pboard readObjectsForClasses:@[NSURL.class]
+                                                   options:@{NSPasteboardURLReadingFileURLsOnlyKey:@YES}];
+    for (NSURL *file in files) {
+        if (file.isFileURL && file.path.isAbsolutePath) fileDroppedToDockIcon(file.path);
     }
 }
 
@@ -287,7 +250,7 @@
                          MJShowDockIconKey: @NO,
                          MJShowMenuIconKey: @YES,
                          HSAutoLoadExtensions: @YES,
-                         HSUploadCrashDataKey: @YES,
+                         HSUploadCrashDataKey: @NO,
                          HSAppleScriptEnabledKey: @NO,
                          HSOpenConsoleOnDockClickKey: @YES,
                          HSPreferencesDarkModeKey: @NO,
@@ -300,17 +263,17 @@
 }
 
 - (IBAction) showConsoleWindow:(id)sender {
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    LESActivate();
     [[MJConsoleWindowController singleton] showWindow: nil];
 }
 
 - (IBAction) showPreferencesWindow:(id)sender {
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    LESActivate();
     [[MJPreferencesWindowController singleton] showWindow: nil];
 }
 
 - (IBAction) showAboutPanel:(id)sender {
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    LESActivate();
     @try {
         [[NSApplication sharedApplication] orderFrontStandardAboutPanel: nil];
     } @catch (NSException *exception) {
@@ -322,27 +285,41 @@
     [[NSApplication sharedApplication] terminate:nil];
 }
 
+- (void)showConfigOpenError {
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = LESLocalized(@"Unable to open init.lua", @"init.lua を開けませんでした");
+    alert.informativeText = LESLocalized(@"Check the configuration folder permissions and your text editor.",
+                                         @"設定フォルダのアクセス権とテキストエディタを確認してください。");
+    [alert runModal];
+}
+
 - (IBAction) openConfig:(id)sender {
-    NSString* path = MJConfigFileFullPath();
-
-    if (![[NSFileManager defaultManager] fileExistsAtPath:path]) {
-        [[NSFileManager defaultManager] createFileAtPath:path
-                                                contents:[NSData data]
-                                              attributes:nil];
+    NSURL *url = [NSURL fileURLWithPath:MJConfigFileFullPath()];
+    if (![NSFileManager.defaultManager fileExistsAtPath:url.path] &&
+        ![[NSData data] writeToURL:url options:NSDataWritingWithoutOverwriting error:nil]) {
+        [self showConfigOpenError];
+        return;
     }
-
-    NSWorkspace *workspace = [NSWorkspace sharedWorkspace];
-    if ([workspace openFile:path] == NO) {
-        // No app is associated with .lua files, so fall back on TextEdit
-        [workspace openFile:path withApplication:@"TextEdit" andDeactivate:YES];
+    NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+    if ([workspace openURL:url]) return;
+    NSURL *editor = [workspace URLForApplicationWithBundleIdentifier:@"com.apple.TextEdit"];
+    if (!editor) {
+        [self showConfigOpenError];
+        return;
     }
+    [workspace openURLs:@[url] withApplicationAtURL:editor configuration:NSWorkspaceOpenConfiguration.configuration
+        completionHandler:^(NSRunningApplication *app, NSError *error) {
+            if (!app || error) dispatch_async(dispatch_get_main_queue(), ^{ [self showConfigOpenError]; });
+        }];
 }
 
 - (void)showMjolnirMigrationNotification {
     NSAlert *alert = [[NSAlert alloc] init];
     [alert addButtonWithTitle:@"OK"];
-    [alert setMessageText:@"Hammerspoon crash detected"];
-    [alert setInformativeText:@"Your init.lua is loading Mjolnir modules and a previous launch crashed.\n\nHammerspoon ships with updated versions of many of the Mjolnir modules, with both new features and many bug fixes.\n\nPlease consult our API documentation and migrate your config."];
+    alert.messageText = LESLocalized(@"Previous launch crashed", @"前回の起動時にクラッシュしました");
+    alert.informativeText = LESLocalized(
+        @"Your init.lua loads Mjolnir modules. See the Hammerspoon API documentation to migrate your configuration.",
+        @"init.lua が Mjolnir モジュールを読み込んでいます。Hammerspoon の API ドキュメントに従って設定を移行してください。");
     [alert setAlertStyle:NSAlertStyleCritical];
     [alert runModal];
 }

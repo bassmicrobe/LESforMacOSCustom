@@ -34,13 +34,8 @@
 	<true/>
 	<key>NSAppSleepDisabled</key>
 	<true/>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-	</dict>
 	<key>NSAppleEventsUsageDescription</key>
-	<string>Hammerspoon needs to send events to automate applications.</string>
+	<string>Live Enhancement Suite Custom sends events to automate Ableton Live.</string>
 	<key>NSAppleScriptEnabled</key>
 	<true/>
 	<key>NSCameraUsageDescription</key>

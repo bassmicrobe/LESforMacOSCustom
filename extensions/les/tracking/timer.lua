@@ -12,12 +12,14 @@
 
 local notifs = require("tracking.notifications")
 local storageKey = require("util.storagekey")
+local identity = require("tracking.projectidentity")
+local guard = require("util.fileguard")
 
 local AUTOSAVE_INTERVAL = 60 -- seconds between periodic disk flushes
 local lastAutosave = 0
 
 local function timerFilePath(name)
-    return GetDataPath("resources/time/" .. storageKey.forProject(name) .. "_time.txt")
+    return GetDataPath("resources/time/" .. identity.key(name, storageKey) .. "_time.txt")
 end
 
 local function legacyTimerFilePath(name)
@@ -25,24 +27,77 @@ local function legacyTimerFilePath(name)
     return GetDataPath("resources/time/" .. legacyName .. "_time.txt")
 end
 
-local function saveTimerToDisk(name)
-    local val = tonumber(_G["timer_" .. name]) or 0
-    ShellCreateDirectory(strJoinPaths(ScriptUserResourcesPath, "time"))
-    ShellOverwriteFile(val, timerFilePath(name))
+local pending, baseline = {}, {}
+local currentProject
+local ENOENT = 2
+
+local function warn(key)
+    print("[timer] " .. key)
+    hs.alert.show(L(key))
 end
 
-local function loadTimerFromDisk(name)
-    local file = io.open(timerFilePath(name), "r")
-    if not file then file = io.open(legacyTimerFilePath(name), "r") end
-    if not file then
-        _G["timer_" .. name] = 0
-        return false
-    end
+local function diskSeconds(project)
+    local file, err = identity.open(_ENV, project, timerFilePath, legacyTimerFilePath)
+    if err then return nil end
+    if not file then return 0 end
+    local raw = file:read("*a")
+    local seconds = raw and math.tointeger(raw)
+    if not file:close() or not seconds or seconds < 0 or seconds == math.maxinteger then return nil end
+    return seconds
+end
 
-    local firstLine = file:read("*l")
-    file:close()
-    _G["timer_" .. name] = tonumber(firstLine) or 0
-    return true
+local function persist(project, seconds, reset)
+    if not ShellCreateDirectory(strJoinPaths(ScriptUserResourcesPath, "time")) then return false end
+    local path = timerFilePath(project)
+    return guard(_ENV, path, function()
+        local current = diskSeconds(project)
+        local previous = baseline[path]
+        if not previous or not current or (reset and current ~= previous) then return false end
+        local delta = seconds - previous
+        if not reset and (delta < 0 or delta >= math.maxinteger - current) then return false end
+        local merged = reset and 0 or current + delta
+        if not ShellOverwriteFile(merged, path) then return false end
+        baseline[path] = merged
+        return true, merged
+    end)
+end
+
+local function flush(name, quiet)
+    local seconds = _G["timer_" .. name]
+    if seconds == nil then return end -- Failed reads must never turn into zero writes.
+    local path = timerFilePath(currentProject)
+    local ok, merged = persist(currentProject, seconds)
+    if ok then
+        pending[path] = nil
+        _G["timer_" .. name] = merged
+    else
+        if quiet then print("[timer] shutdown save failed")
+        elseif not pending[path] then warn("timer_write_failed") end
+        pending[path] = {project = currentProject, seconds = seconds}
+    end
+end
+
+local function leaveProject()
+    flush(trackname)
+    local path = timerFilePath(currentProject)
+    if not pending[path] then baseline[path] = nil end
+    _G["timer_" .. trackname] = nil
+end
+
+local function loadTimerFromDisk(project)
+    local path = timerFilePath(project)
+    if pending[path] then return pending[path].seconds end
+    baseline[path] = diskSeconds(project)
+    return baseline[path]
+end
+
+local previousShutdown = hs.shutdownCallback
+hs.shutdownCallback = function()
+    if trackname then flush(trackname, true) end
+    for _, record in pairs(pending) do
+        if record.project ~= currentProject and not persist(record.project, record.seconds) then print("[timer] pending save failed") end
+    end
+    if previousShutdown then previousShutdown() end
 end
 
 local function projectNameFromWindowTitle(title)
@@ -55,77 +110,67 @@ local function projectNameFromWindowTitle(title)
 end
 
 function setstricttime() -- this function manages the check box in the menu
-    local appname = getLiveHsAppObj() -- getting new track title
-    if _G.stricttimevar == true then
+    local path = strJoinPaths(ScriptUserResourcesPath, StrictTimeModifier)
+    if _G.stricttimevar then
+        local removed, _, err = os.remove(path)
+        if not removed and err ~= ENOENT then return warn("timer_write_failed") end
         _G.stricttimevar = false
-        ShellDeleteFile(strJoinPaths(ScriptUserResourcesPath, StrictTimeModifier))
-        if appname then
-            clock:start()
-        end
+        if getLiveHsAppObj() then clock:start() end
     else
+        if not ShellOverwriteFile("beta 9", path) then return warn("timer_write_failed") end
         _G.stricttimevar = true
-        ShellOverwriteFile("beta 9", strJoinPaths(ScriptUserResourcesPath, StrictTimeModifier))
-        if isLiveFocused() ~= true then
-            clock:stop()
-        end
+        if not isLiveFocused() then clock:stop() end
     end
     buildMenuBar()
+end
+
+function finishProjectTimer()
+    if not trackname then return end
+    leaveProject()
+    trackname = nil
+    currentProject, _G._lesDocument = nil, nil
+    notifs.onProjectChange(nil)
 end
 
 function coolfunc(_hswindow, _appname, _straw) -- function that handles saving and loading of project times in ~/.les/resources/time/
     local appname = getLiveHsAppObj() -- getting new track title
     local nextTrackName = nil
-    if appname and appname:mainWindow() then
-        local mainwindowname = appname:mainWindow():title()
+    local window = appname and appname:mainWindow()
+    if window then
+        local mainwindowname = window:title()
         -- Export / render detection: notify before updating trackname
-        notifs.checkExport(mainwindowname)
+        notifs.checkExport(type(mainwindowname) == "string" and mainwindowname or "")
         nextTrackName = projectNameFromWindowTitle(mainwindowname)
     end
 
-    if nextTrackName == trackname then
-        if nextTrackName and _G["timer_" .. nextTrackName] == nil then
-            loadTimerFromDisk(nextTrackName)
-        end
-        return nextTrackName ~= nil
-    end
-
-    if trackname ~= nil then
-        local oldTrackName = trackname
-        saveTimerToDisk(oldTrackName)
-        _G["timer_" .. oldTrackName] = nil
-    end
-
+    local nextProject = identity.resolve(_ENV, window, nextTrackName, storageKey)
+    if nextTrackName == trackname and currentProject == nextProject then return trackname ~= nil end
+    if trackname then leaveProject() end
     trackname = nextTrackName
+    currentProject = nextProject
+    _G._lesDocument = type(nextProject) == "table" and nextProject or nil
+    if trackname then
+        local value = loadTimerFromDisk(currentProject)
+        _G["timer_" .. trackname] = value
+        if not value then warn("timer_read_failed") end
+    end
+    -- Initialize hourly notifications from the restored value, not from zero.
     notifs.onProjectChange(trackname)
-    if not trackname then return false end
-
-    loadTimerFromDisk(trackname)
-    return true
+    return trackname ~= nil
 end
-windowfilter = hs.window.filter.new({'Live'}, nil) -- activating the window filter
+windowfilter = hs.window.filter.new({'Live'}, nil)
 windowfilter:subscribe(hs.window.filter.windowTitleChanged, coolfunc) -- if the title of the active window changes, execute this function again.
+-- Switching to another set need not change the title.
+if hs.window.filter.windowFocused then windowfilter:subscribe(hs.window.filter.windowFocused, coolfunc) end
 
--- Cache for timer keys to avoid repeated string concatenation every second
-local timerKeyCache = {}
+local vstWindowState = {enabled = false}
 
-local function getTimerKey(name)
-    local cached = timerKeyCache[name]
-    if cached then return cached end
-    cached = "timer_" .. name
-    timerKeyCache[name] = cached
-    return cached
-end
-
--- Cache for VST window detection
-local vstWindowState = { enabled = false, lastTitle = nil }
-
--- Reset the VST-window detection cache. disablemacros() hard-disables the
--- undo/redo hotkeys; without clearing lastTitle here, refocusing the SAME VST
--- window after re-enabling macros leaves them dead (the title-change guard in
--- timerfunc() never re-fires). Called from disablemacros().
 function resetVstWindowState()
-    vstWindowState.enabled = false
-    vstWindowState.lastTitle = nil
+    if vstWindowState.enabled then
+        undo:disable()
+        redo:disable()
+    end
+    vstWindowState = {enabled = false}
 end
 
 -- Throttle the coolfunc() fallback in timerfunc(). windowfilter + appwatch
@@ -134,36 +179,25 @@ end
 local lastCoolAttempt = 0
 local COOL_RETRY_INTERVAL = 3
 
-local function extractVstName(title)
-    return title:match("^([^/]+)") or title
+local function updateVstWindow()
+    local focused = vstshortcuts == 1 and threadsenabled and isLiveFocused() and hs.window.focusedWindow()
+    local title = focused and focused:title() or nil
+    if title == vstWindowState.lastTitle then return end
+    local kick = title and (title:match("^([^/]+)") or ""):lower() == "kick 2"
+    if not kick then return resetVstWindowState() end
+    if not vstWindowState.enabled and not (undo:enable() and redo:enable()) then
+        undo:disable()
+        redo:disable()
+        print("[LES] VST shortcuts unavailable; leaving both disabled")
+        vstWindowState = {enabled = false, lastTitle = title}
+        return
+    end
+    vstWindowState = {enabled = true, lastTitle = title}
 end
 
 function timerfunc()
-    -- VST window detection (runs every second)
-    -- NOTE: a nil focused window must only skip this block — an early return
-    -- here would also stop time tracking and hourly notifications below
-    local focusedWin = (vstshortcuts == 1) and hs.window.focusedWindow() or nil
-    if vstshortcuts == 1 and focusedWin ~= nil then
-        local title = focusedWin:title()
-        -- Only re-check if window title changed
-        if title ~= vstWindowState.lastTitle then
-            vstWindowState.lastTitle = title
-            local vstName = extractVstName(title):lower()
-            if vstName == "kick 2" then
-                if not vstWindowState.enabled then
-                    print("vst window found")
-                    vstWindowState.enabled = true
-                    undo:enable()
-                    redo:enable()
-                end
-            elseif vstWindowState.enabled then
-                print("vst shortcuts disabled in-daw")
-                vstWindowState.enabled = false
-                undo:disable()
-                redo:disable()
-            end
-        end
-    end
+    -- Losing the window should release Cmd-Z, not interrupt time tracking.
+    updateVstWindow()
 
     -- Track time counting
     local now = hs.timer.secondsSinceEpoch()
@@ -174,13 +208,12 @@ function timerfunc()
             coolfunc()
         end
     end
-    if trackname ~= nil then
-        local timerKey = getTimerKey(trackname)
-        _G[timerKey] = (_G[timerKey] or 0) + 1
-        -- Periodic autosave: flush to disk every 60 seconds so crashes don't lose data
+    if trackname and _G["timer_" .. trackname] ~= nil then
+        local key = "timer_" .. trackname
+        _G[key] = _G[key] + 1
         if (now - lastAutosave) >= AUTOSAVE_INTERVAL then
             lastAutosave = now
-            saveTimerToDisk(trackname)
+            flush(trackname)
         end
     end
 
@@ -198,9 +231,10 @@ function requesttime() -- this is the function for when someone checks the curre
         return
     end
 
-    -- The timer global may be nil (no tick yet) — tonumber-or-0 keeps
-    -- the comparison from throwing in either case
-    local totalSeconds = tonumber(_G["timer_" .. trackname]) or 0
+    local project = trackname
+    local initialProject = currentProject
+    local totalSeconds = _G["timer_" .. project]
+    if not totalSeconds then return warn("timer_read_failed") end
     if totalSeconds <= 0 then
         currenttime = L("timer_zero")
     else
@@ -223,11 +257,14 @@ function requesttime() -- this is the function for when someone checks the curre
     if response == L("btn_reset_time") then
         response = hs.dialog.blockAlert(L("timer_reset_title"), L("timer_reset_detail"), L("btn_no"), L("btn_yes"),
             "NSCriticalAlertStyle")
-        if response == L("btn_yes") then
-            -- Reset in-memory value first, then persist 0 — calling coolfunc() here would
-            -- re-save the pre-reset value before clearing it, which is the old bug.
-            _G["timer_" .. trackname] = 0
-            saveTimerToDisk(trackname)
+        if response == L("btn_yes") and currentProject == initialProject then
+            if persist(currentProject, 0, true) then
+                _G["timer_" .. project] = 0
+                pending[timerFilePath(currentProject)] = nil
+                notifs.onProjectChange(project)
+            else
+                warn("timer_write_failed")
+            end
         end
     end
 

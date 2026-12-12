@@ -70,6 +70,32 @@ describe("track notes storage", function()
         end
     end)
 
+    it("does not shadow an array of notes missing its track mapping", function()
+        writeLegacy("fixture", '[{"ts":1,"body":"keep"}]')
+        assert.is_false(tracknotes.addNote("fixture", "Lead", "new note"))
+        for name in lfs.dir(TEST_DIR .. "/tracknotes") do
+            assert.is_true(name == "." or name == ".." or name == "fixture.json")
+        end
+    end)
+
+    it("does not overwrite damaged JSON when adding a track note", function()
+        local path = writeLegacy("fixture", "{damaged")
+        assert.is_false(tracknotes.addNote("fixture", "Lead", "new note"))
+        local stored = assert(io.open(path, "r"))
+        assert.are.equal("{damaged", stored:read("*a"))
+        assert(stored:close())
+        local entries = 0
+        for name in lfs.dir(TEST_DIR .. "/tracknotes") do
+            if name ~= "." and name ~= ".." then entries = entries + 1 end
+        end
+        assert.are.equal(1, entries)
+    end)
+
+    it("ignores non-finite and unrepresentable track-note timestamps", function()
+        writeLegacy("fixture", '{"Lead":[{"ts":"1e309","body":"bad"},{"ts":"1e30","body":"bad"}]}')
+        assert.has_no.errors(function() assert.same({Lead = {}}, tracknotes.loadAll("fixture")) end)
+    end)
+
     it("sanitizes malformed on-disk records before exposing them", function()
         writeLegacy("fixture", [[{
           "Lead": [
@@ -112,6 +138,18 @@ describe("track notes storage", function()
 
         local all = tracknotes.loadAll("fixture")
         assert.are.equal("saved", all.Lead[1].body)
+    end)
+
+    it("keeps same-name sets and delayed changes bound to the original document", function()
+        local a = {name="fixture",id="set_"..string.rep("a",64),inherit=true}
+        local b = {name="fixture",id="set_"..string.rep("b",64),inherit=false}
+        assert.is_true(tracknotes.addNote("fixture","Lead","legacy"))
+        assert.is_true(tracknotes.addNote(b,"Lead","second"))
+        assert.is_true(tracknotes.addNote(a,"Lead","first"))
+        assert.are.equal("legacy",tracknotes.loadAll(a).Lead[1].body)
+        assert.are.equal("first",tracknotes.loadAll(a).Lead[2].body)
+        assert.are.equal("second",tracknotes.loadAll(b).Lead[1].body)
+        assert.are.equal(1,#tracknotes.loadAll("fixture").Lead)
     end)
 
     it("deletes only the selected note when timestamps collide", function()

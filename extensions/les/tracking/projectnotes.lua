@@ -14,9 +14,14 @@
 
 local projectnotes = {}
 local storageKey = require("util.storagekey")
+local identity = require("tracking.projectidentity")
+local recovery = require("util.recovery")
 local noteId = require("util.noteid")
+local writeAtomic = require("util.atomicfile")
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
 local utf8text = require("util.utf8text")
+local notecontext = require("util.notecontext")
 
 ---@type hs.webview|nil
 local _webview = nil
@@ -42,7 +47,7 @@ end
 ---@param projectName string
 ---@return string
 local function notesFilePath(projectName)
-    return strJoinPaths(notesDir(), storageKey.forProject(projectName) .. ".json")
+    return strJoinPaths(notesDir(), identity.key(projectName, storageKey) .. ".json")
 end
 
 local function legacyNotesFilePath(projectName)
@@ -50,32 +55,34 @@ local function legacyNotesFilePath(projectName)
     return strJoinPaths(notesDir(), legacyName .. ".json")
 end
 
-local function openNotesFile(projectName)
-    local file = io.open(notesFilePath(projectName), "r")
-    if file then return file end
-    return io.open(legacyNotesFilePath(projectName), "r")
+function projectnotes.currentProject()
+    return identity.current(_ENV)
 end
 
 --- Load notes for a project. Returns an array sorted by timestamp ascending.
 ---@param projectName string
 ---@return table
 function projectnotes.load(projectName)
-    local f = openNotesFile(projectName)
-    if not f then return {} end
+    local f, openError, path = identity.open(_ENV, projectName, notesFilePath, legacyNotesFilePath)
+    if not f then return {}, openError end
     local raw = f:read("*a")
-    f:close()
-    if not raw or raw == "" then return {} end
+    local closed = f:close()
+    if not raw or raw == "" or not closed then return {}, "project notes could not be read" end
     local ok, data = pcall(hs.json.decode, raw)
-    if not (ok and type(data) == "table") then return {} end
+    if not (ok and type(data) == "table") then return {}, "project notes JSON is invalid" end
+    for index in pairs(data) do
+        if type(index) ~= "number" then return {}, "project notes array expected" end
+    end
     -- The notes file is an untrusted boundary (may be hand-edited or written by
     -- another tool). Keep only well-formed records with a numeric timestamp and
     -- coerce body to a string, so downstream os.date/string.format/gsub can
     -- never throw on a malformed entry and brick the whole panel.
-    local cleaned = {}
+    local cleaned, damaged = {}, false
     for index, n in ipairs(data) do
+        if type(n) ~= "table" or not noteId.timestamp(n.timestamp) or type(n.body) ~= "string" then damaged = true end
         if type(n) == "table" then
-            local ts = math.floor(tonumber(n.timestamp) or 0)
-            if ts > 0 then
+            local ts = noteId.timestamp(n.timestamp)
+            if ts then
                 cleaned[#cleaned + 1] = {
                     id = noteId.normalize(n.id, ts, index),
                     timestamp = ts,
@@ -84,50 +91,33 @@ function projectnotes.load(projectName)
             end
         end
     end
-    return cleaned
+    return cleaned, nil, damaged and path == notesFilePath(projectName) and raw or nil
 end
 
 --- Save notes for a project.
 ---@param projectName string
 ---@param notes table
-function projectnotes.save(projectName, notes)
+function projectnotes.save(projectName, notes, damaged)
     ShellCreateDirectory(notesDir())
     local path = notesFilePath(projectName)
     -- Guard the encode: hs.json.encode can return nil on a bad table, which the
     -- old code would happily write (truncating the file). Bail instead.
     local ok, json = pcall(hs.json.encode, notes, true)
     if not ok or type(json) ~= "string" then return false end
-    -- Atomic write: encode to a temp file then rename over the target so an
-    -- interrupted/failed write never leaves truncated/corrupt notes behind.
-    local tmp = path .. ".tmp"
-    local f = io.open(tmp, "w")
-    if not f then return false end
-    local written = f:write(json)
-    if not written then
-        f:close()
-        os.remove(tmp)
-        return false
-    end
-    if not f:close() then
-        os.remove(tmp)
-        return false
-    end
-    if not os.rename(tmp, path) then
-        os.remove(tmp)
-        return false
-    end
-    return true
+    if not recovery.preserve(_ENV, path, damaged) then return false, "recovery copy failed" end
+    return writeAtomic(path, json, _ENV)
 end
 
 --- Append a new note entry.
 ---@param projectName string
 ---@param text string
-function projectnotes.addNote(projectName, text)
+local function addNote(projectName, text)
     if type(text) ~= "string" or text:match("^%s*$")
         or not utf8text.isWithinLimit(text, MAX_NOTE_LENGTH) then
         return false
     end
-    local notes = projectnotes.load(projectName)
+    local notes, readError, damaged = projectnotes.load(projectName)
+    if readError then return false, readError end
     local updated = {}
     for index, note in ipairs(notes) do updated[index] = note end
     updated[#updated + 1] = {
@@ -135,16 +125,21 @@ function projectnotes.addNote(projectName, text)
         timestamp = math.floor(hs.timer.secondsSinceEpoch()),
         body      = text,
     }
-    return projectnotes.save(projectName, updated)
+    return projectnotes.save(projectName, updated, damaged)
+end
+
+function projectnotes.addNote(projectName, text)
+    return recovery.edit(_ENV, notesFilePath, notesDir, projectName, addNote, text)
 end
 
 --- Delete a note identified by its persistent id. Numeric timestamps remain
 --- accepted for old callers, but remove only the first match.
 ---@param projectName string
 ---@param identifier string|number
-function projectnotes.deleteNote(projectName, identifier)
+local function deleteNote(projectName, identifier)
     if type(identifier) ~= "string" and type(identifier) ~= "number" then return false end
-    local notes = projectnotes.load(projectName)
+    local notes, readError, damaged = projectnotes.load(projectName)
+    if readError then return false, readError end
     local newNotes = {}
     local removed = false
     for _, n in ipairs(notes) do
@@ -157,7 +152,11 @@ function projectnotes.deleteNote(projectName, identifier)
         end
     end
     if not removed then return false end
-    return projectnotes.save(projectName, newNotes)
+    return projectnotes.save(projectName, newNotes, damaged)
+end
+
+function projectnotes.deleteNote(projectName, identifier)
+    return recovery.edit(_ENV, notesFilePath, notesDir, projectName, deleteNote, identifier)
 end
 
 -- ── HTML builder ──────────────────────────────────────────────────────
@@ -207,6 +206,7 @@ end
 ---@param notes table
 ---@return string
 local function buildNotesHTML(projectName, notes)
+    if type(projectName) == "table" then projectName = identity.name(projectName) end
     local displayName = (projectName == "unsaved_project")
         and L("notes_unsaved_project")
         or escapeHTML(projectName)
@@ -345,7 +345,16 @@ function resize(el) {
     el.style.height = Math.min(el.scrollHeight, 110) + 'px';
 }
 function onKey(e) {
+    if (e.isComposing || e.keyCode === 229) return;
     if (e.key === 'Enter' && e.metaKey) { e.preventDefault(); submit(); }
+}
+function confirmContextChange() {
+    if (notePending || deletionPending || document.getElementById('aiBtn').disabled) {
+        setStatus('__CONTEXT_BUSY_JS__', false);
+        return false;
+    }
+    var input = document.getElementById('inp');
+    return !input.value.trim() || confirm('__CONTEXT_CONFIRM_JS__');
 }
 // Always stringify: WKWebView → Lua is most reliable as JSON text
 // (bridged NSDictionary tables can fail key lookups on the Lua side).
@@ -435,6 +444,8 @@ document.getElementById('inp').focus();
         AI_SUMMARY_JS = jsEscape(L("projectnotes_ai_summary")),
         AI_ADDED_JS = jsEscape(L("projectnotes_ai_added")),
         AI_FAILED_JS = jsEscape(L("projectnotes_ai_failed")),
+        CONTEXT_BUSY_JS = jsEscape(L("notes_context_busy")),
+        CONTEXT_CONFIRM_JS = jsEscape(L("notes_context_confirm")),
     })
     return string.format(template, displayName, timelineHTML)
 end
@@ -444,7 +455,12 @@ end
 --- Refresh only the timeline so draft text, focus and live regions survive.
 local function refreshTimeline(webview, projectName)
     if not webview or not projectName then return end
-    local timelineHTML = buildTimelineHTML(projectnotes.load(projectName))
+    local notes, readError = projectnotes.load(projectName)
+    if readError then
+        HSMakeAlert(programName, L("notes_load_failed"), true, "warning")
+        return
+    end
+    local timelineHTML = buildTimelineHTML(notes)
     local ok, encoded = pcall(hs.json.encode, timelineHTML)
     if not ok or type(encoded) ~= "string" then return end
     pcall(function() webview:evaluateJavaScript("replaceTimeline(" .. encoded .. ")") end)
@@ -452,17 +468,36 @@ end
 
 --- Open (or focus) the project notes panel for the current project.
 function openProjectNotes()
-    local projectName = _G.trackname or "unsaved_project"
+    local projectName = projectnotes.currentProject()
+    if _webview then notecontext.cancel(_webview) end
+    local notes, readError = projectnotes.load(projectName)
+    if readError then
+        HSMakeAlert(programName, L("notes_load_failed"), true, "warning")
+        return
+    end
 
     -- Reopening the same project must preserve the user's draft. A real project
     -- change gets a new document because the header and data context differ.
     if _webview ~= nil then
         local projectChanged = _currentProject ~= projectName
-        _currentProject = projectName
         if projectChanged then
-            _summaryGeneration = _summaryGeneration + 1
-            _summaryPendingProject = nil
-            _webview:html(buildNotesHTML(projectName, projectnotes.load(projectName)))
+            local currentWebview, previousProject = _webview, _currentProject
+            notecontext.confirm(currentWebview, function()
+                return _webview == currentWebview and _currentProject == previousProject
+            end, function()
+                local currentNotes, currentError = projectnotes.load(projectName)
+                if currentError then
+                    HSMakeAlert(programName, L("notes_load_failed"), true, "warning")
+                    return
+                end
+                local html = buildNotesHTML(projectName, currentNotes)
+                currentWebview:html(html)
+                _currentProject = projectName
+                _summaryGeneration = _summaryGeneration + 1
+                _summaryPendingProject = nil
+            end, function()
+                HSMakeAlert(programName, L("notes_context_failed"), true, "warning")
+            end)
         else
             refreshTimeline(_webview, projectName)
         end
@@ -480,6 +515,7 @@ function openProjectNotes()
     -- 長いメモでは les://note-add?text=... が URL 長制限を超える。postMessage で Lua に渡す。
     _notesUC = hs.webview.usercontent.new("lesProjectNotes")
     _notesUC:setCallback(function(msg)
+        if not acceptsMessage(msg, _webview) then return end
         if type(msg) ~= "table" then return end
         local body = msg.body
         -- JS sends JSON.stringify(...); also accept a bridged table for safety
@@ -488,7 +524,7 @@ function openProjectNotes()
             if ok and type(decoded) == "table" then
                 body = decoded
             else
-                print("[projectnotes] message decode failed:", tostring(body):sub(1, 120))
+                print("[projectnotes] message decode failed; ignoring invalid payload")
                 return
             end
         end
@@ -556,8 +592,8 @@ function openProjectNotes()
                 end
                 return
             end
-            local notes = projectnotes.load(projectAtRequest)
-            if #notes == 0 then
+            local summaryNotes = projectnotes.load(projectAtRequest)
+            if #summaryNotes == 0 then
                 _summaryPendingProject = nil
                 if requestWebview == _webview then
                     requestWebview:evaluateJavaScript(string.format(
@@ -566,11 +602,11 @@ function openProjectNotes()
                 return
             end
             local lines = {}
-            for _, n in ipairs(notes) do
+            for _, n in ipairs(summaryNotes) do
                 lines[#lines + 1] = os.date("%Y/%m/%d %H:%M", n.timestamp) .. " - " .. n.body
             end
             local prompt = string.format(L("projectnotes_summary_user_prompt"),
-                projectAtRequest or "", table.concat(lines, "\n"))
+                identity.name(projectAtRequest) or "", table.concat(lines, "\n"))
             _openai.chat(
                 {
                     { role = "system", content = L("projectnotes_summary_system_prompt") },
@@ -580,10 +616,12 @@ function openProjectNotes()
                     if requestGeneration ~= _summaryGeneration then return end
                     _summaryPendingProject = nil
                     if err then
-                        print("[projectnotes] AI summary failed: " .. tostring(err))
+                        local message = L("projectnotes_summary_request_failed")
+                        if err == "consent_cancelled" then message = L("ai_consent_cancelled") end
+                        if err == "credential_failed" then message = L("ai_credential_failed") end
                         if requestWebview == _webview and _currentProject == projectAtRequest then
                             requestWebview:evaluateJavaScript(string.format(
-                                "summaryResult(false,'%s')", jsEscape(L("projectnotes_summary_request_failed"))))
+                                "summaryResult(false,'%s')", jsEscape(message)))
                         end
                         return
                     end
@@ -605,6 +643,11 @@ function openProjectNotes()
                                 "summaryResult(false,'%s')", jsEscape(L("projectnotes_summary_save_failed"))))
                         end
                     end
+                end,
+                "summary",
+                function()
+                    return requestGeneration == _summaryGeneration
+                        and requestWebview == _webview and _currentProject == projectAtRequest
                 end
             )
         end
@@ -618,10 +661,11 @@ function openProjectNotes()
     _webview:windowTitle(L("projectnotes_title"))
     _webview:level(hs.drawing.windowLevels.floating)
     _webview:allowTextEntry(true)
-    _webview:html(buildNotesHTML(projectName, projectnotes.load(projectName)))
+    _webview:html(buildNotesHTML(projectName, notes))
 
     _webview:windowCallback(function(action)
         if action == "closing" and _webview == currentWebview then
+            notecontext.cancel(currentWebview)
             _summaryGeneration = _summaryGeneration + 1
             _summaryPendingProject = nil
             _webview = nil

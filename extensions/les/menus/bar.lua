@@ -6,6 +6,20 @@
 --  Distributed under the MIT software license, see the accompanying
 --  file COPYING.txt or visit https://opensource.org/license/mit/
 
+local function reloadFromBar()
+  local ok, reason = reloadLES()
+  if ok ~= false then return end
+  if reason == "startup" then
+    HSMakeAlert(programName, L("startup_preferences_failed"), true, "warning")
+  elseif reason == "menu" then
+    HSMakeAlert(programName, L("menu_refresh_failed"), true, "warning")
+  elseif reason == "settings" then
+    HSMakeAlert(programName, L("settings_load_failed"), true, "warning")
+  elseif reason == "preferences" then
+    HSMakeAlert(programName, L("settings_write_failed_alert"), true, "warning")
+  end
+end
+
 function getMenuBar(debugEnabled, strictEnabled)
   -- Menu bar items and configuration options kept as
   -- a local variable to isolate it from the global context
@@ -149,9 +163,7 @@ function getMenuBar(debugEnabled, strictEnabled)
     debug = false,
     state = nil,
     title = L("menu_reload"),
-    fn = function()
-      reloadLES()
-    end
+    fn = reloadFromBar
   }, {
     debug = false,
     state = nil,
@@ -173,9 +185,11 @@ function getMenuBar(debugEnabled, strictEnabled)
     title = L("menu_language"),
     fn = function()
       local next = (_G.uiLanguage == "ja") and "en" or "ja"
-      settingsManager:writeVal("language", next)
+      if not settingsManager:writeVal("language", next) then
+        return HSMakeAlert(programName, L("settings_write_failed_alert"), true, "warning")
+      end
       _G.uiLanguage = next
-      reloadLES()
+      reloadFromBar()
     end
   }, {
     debug = false,

@@ -12,6 +12,8 @@
 
 function disablemacros() -- this function stops all of the eventtap events, causing the shortcuts to be disabled.
     threadsenabled = false
+    if type(_G.cancelPendingPluginLoad) == "function" then _G.cancelPendingPluginLoad() end
+    if type(_G.cancelPendingSaveAs) == "function" then _G.cancelPendingSaveAs() end
     if dingodango then
         dingodango:stop()
     end
@@ -20,19 +22,14 @@ function disablemacros() -- this function stops all of the eventtap events, caus
     _G.quickmacro:stop()
     firstRightClick:stop()
 
-    if vstshortcuts == 1 then
-        vstshenabled = 0
-        undo:disable()
-        redo:disable()
-        -- Clear the VST-window detection cache so timerfunc() re-detects and
-        -- re-enables undo/redo when the same VST window is refocused (#48).
-        if type(resetVstWindowState) == "function" then resetVstWindowState() end
-    end
+    if type(resetVstWindowState) == "function" then resetVstWindowState() end
 
-    if keyhandlerevent then
-        keyhandlerevent:stop()
+    if type(_G.refreshPianoShortcut) == "function" then
+        _G.refreshPianoShortcut()
+    else
+        if keyhandlerevent then keyhandlerevent:stop() end
+        modifierHandler:stop()
     end
-    modifierHandler:stop()
 
     -- Update menubar icon to reflect inactive state
     if updateMenuBarState then updateMenuBarState("inactive") end
@@ -64,85 +61,73 @@ function enablemacros() -- this function enables all of the eventtap events, cau
     if showStatusHUD      then showStatusHUD("active") end
 end
 
-disablemacros() -- macros are turned off by default because live is never focused at this point in time, hammerspoon is.
--- if it was, the watcher would turn it on again anyway
-
-threadsenabled = false
-appwatcher = hs.application.watcher.new(function(name, event, app)
-    appwatch(name, event, app)
-end):start() -- terminates hotkeys when ableton is unfocussed
-
--- If Ableton was already frontmost when LES finished loading, no activated event
--- runs until the user switches apps; without this, event taps stay stopped.
-if isLiveFocused() and threadsenabled == false then
-    print("live was already front at LES init — enabling macros")
-    enablemacros()
-    clock:start()
-    _G.pausebutton:start()
+-- After termination hs.application is only guaranteed to expose its PID.
+-- Remember a PID only while the bundle identity can still be verified.
+local livePID
+local activation
+local function syncFocus(focused)
+    if focused then
+        local app = getLiveHsAppObj()
+        if app then livePID = app:pid() end
+        if _G.macrosPaused then
+            if updateMenuBarState then updateMenuBarState("paused") end
+        elseif not threadsenabled then
+            enablemacros()
+        end
+        clock:start()
+        _G.pausebutton:start()
+        coolfunc()
+    else
+        if threadsenabled then disablemacros() end
+        _G.pausebutton:stop()
+        if _G.stricttimevar then clock:stop() end
+    end
 end
 
-function appwatch(name, event, app)
-    -- If something other than Live got caught by the application watcher, just
-    -- silently pretend it doesn't exist and hope the next event nets us a Live
-    -- instance
-    if isHsAppObjLive(app) == false then
-        return
-    end
-
-    if event == hs.application.watcher.terminated then
-        if clock:running() == true then
-            clock:stop()
-        end
-        coolfunc()
-        -- Live is gone: drop the cached app object (otherwise getLiveHsAppObj
-        -- hands back a dead handle for up to the cache TTL) and the valid-titles
-        -- cache (so a different Live version re-populates it on next use).
+function appwatch(_name, event, app)
+    local watcher = hs.application.watcher
+    if event == watcher.terminated then
+        if not livePID or not app or app:pid() ~= livePID then return end
+        activation = nil
+        livePID = nil
         invalidateLiveAppCache()
         if type(invalidateValidTitlesCache) == "function" then invalidateValidTitlesCache() end
-        print("Live was quit")
+        clock:stop()
+        _G.pausebutton:stop()
+        disablemacros()
+        _G.macrosPaused = false
+        finishProjectTimer()
         return
     end
-
-    -- Only invalidate cache when the Live app itself is involved
+    if not isHsAppObjLive(app) then return end
     invalidateLiveAppCache()
+    if event ~= watcher.activated and event ~= watcher.deactivated then return end
 
-    if event == hs.application.watcher.activated or event == hs.application.watcher.deactivated then
-        -- Do not compare hs.application userdata with == (can be false for the same running app).
-        local focusedWin = hs.window.focusedWindow()
-        local frontApp = focusedWin and focusedWin:application()
-        local liveFocused = frontApp ~= nil and isHsAppObjLive(frontApp)
-
-        if liveFocused then
-            if threadsenabled == false then
-                print("live is in window focus")
-                enablemacros()
-                clock:start()
-                _G.pausebutton:start()
-            end
-        elseif threadsenabled == true then
-            print("live is not in window focus")
-            disablemacros()
-            if _G.stricttimevar == true then
-                clock:stop()
-                _G.pausebutton:stop()
-            else
-                print("clock wasn't stopped because strict time is off")
-            end
-        end
-
-        -- Focus can lag slightly behind Live activation; one delayed sync avoids taps staying off.
-        if event == hs.application.watcher.activated and not liveFocused then
-            hs.timer.doAfter(0.12, function()
-                if isLiveFocused() and threadsenabled == false then
-                    print("live focus delayed sync — enabling macros")
-                    enablemacros()
-                    clock:start()
-                    _G.pausebutton:start()
-                end
-            end)
-        end
+    if event == watcher.deactivated then
+        -- The OS frontmost query can still refer to the outgoing window.
+        activation = nil
+        syncFocus(false)
+        return
+    end
+    livePID = app:pid()
+    local token = {}
+    activation = token
+    local focused = isLiveFocused()
+    syncFocus(focused)
+    if not focused then
+        -- Focus sometimes arrives after activation. Ignore superseded events.
+        hs.timer.doAfter(0.12, function()
+            if activation == token and isLiveFocused() then syncFocus(true) end
+        end)
     end
 end
+
+disablemacros()
+_G.macrosPaused = false
+local running = getLiveHsAppObj()
+if running then livePID = running:pid() end
+appwatcher = hs.application.watcher.new(appwatch):start()
+syncFocus(isLiveFocused())
 
 hs.dockIcon(false) -- removes the hammerspoon icon from the dock
 if console then

@@ -5,9 +5,14 @@
 
 local tracknotes = {}
 local storageKey = require("util.storagekey")
+local identity = require("tracking.projectidentity")
+local recovery = require("util.recovery")
 local noteId = require("util.noteid")
+local writeAtomic = require("util.atomicfile")
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
 local utf8text = require("util.utf8text")
+local notecontext = require("util.notecontext")
 
 ---@type hs.webview|nil
 local _webview = nil
@@ -29,7 +34,7 @@ local function notesDir()
 end
 
 local function notesFilePath(projectName)
-    return strJoinPaths(notesDir(), storageKey.forProject(projectName) .. ".json")
+    return strJoinPaths(notesDir(), identity.key(projectName, storageKey) .. ".json")
 end
 
 local function legacyNotesFilePath(projectName)
@@ -39,32 +44,29 @@ local function legacyNotesFilePath(projectName)
     return strJoinPaths(notesDir(), legacyName .. ".json")
 end
 
-local function openNotesFile(projectName)
-    local file = io.open(notesFilePath(projectName), "r")
-    if file then return file end
-    return io.open(legacyNotesFilePath(projectName), "r")
-end
-
 --- Load all track notes for a project.
 ---@param projectName string
 ---@return table  {trackName = [{ts, body}]}
 function tracknotes.loadAll(projectName)
-    local f = openNotesFile(projectName)
-    if not f then return {} end
+    local f, openError, path = identity.open(_ENV, projectName, notesFilePath, legacyNotesFilePath)
+    if not f then return {}, openError end
     local raw = f:read("*a")
-    f:close()
-    if not raw or raw == "" then return {} end
+    local closed = f:close()
+    if not raw or raw == "" or not closed then return {}, "track notes could not be read" end
     local ok, data = pcall(hs.json.decode, raw)
-    if not ok or type(data) ~= "table" then return {} end
+    if not ok or type(data) ~= "table" then return {}, "track notes JSON is invalid" end
 
-    local cleaned = {}
+    local cleaned, damaged = {}, false
     for trackName, notes in pairs(data) do
-        if type(trackName) == "string" and trackName ~= "" and type(notes) == "table" then
+        if type(trackName) ~= "string" then return {}, "track notes map expected" end
+        if trackName ~= "" and type(notes) == "table" then
             local cleanNotes = {}
+            for k in pairs(notes) do if type(k) ~= "number" then damaged = true end end
             for index, note in ipairs(notes) do
+                if type(note) ~= "table" or not noteId.timestamp(note.ts) or type(note.body) ~= "string" then damaged = true end
                 if type(note) == "table" then
-                    local timestamp = math.floor(tonumber(note.ts) or 0)
-                    if timestamp > 0 then
+                    local timestamp = noteId.timestamp(note.ts)
+                    if timestamp then
                         cleanNotes[#cleanNotes + 1] = {
                             id = noteId.normalize(note.id, timestamp, index),
                             ts = timestamp,
@@ -74,9 +76,11 @@ function tracknotes.loadAll(projectName)
                 end
             end
             cleaned[trackName] = cleanNotes
+        else
+            damaged = true
         end
     end
-    return cleaned
+    return cleaned, nil, damaged and path == notesFilePath(projectName) and raw or nil
 end
 
 --- Save all track notes for a project.
@@ -84,32 +88,15 @@ end
 ---@param data table
 ---@return boolean ok
 ---@return string|nil err
-function tracknotes.saveAll(projectName, data)
+function tracknotes.saveAll(projectName, data, damaged)
     if type(data) ~= "table" then return false, "track notes data must be a table" end
     ShellCreateDirectory(notesDir())
     local path = notesFilePath(projectName)
     local ok, json = pcall(hs.json.encode, data, true)
     if not ok or type(json) ~= "string" then return false, "track notes JSON encoding failed" end
 
-    local tempPath = path .. ".tmp"
-    local f, openError = io.open(tempPath, "w")
-    if not f then return false, tostring(openError) end
-    local written, writeError = f:write(json)
-    if not written then
-        f:close()
-        os.remove(tempPath)
-        return false, tostring(writeError)
-    end
-    local closed, closeError = f:close()
-    if not closed then
-        os.remove(tempPath)
-        return false, tostring(closeError)
-    end
-    local renamed, renameError = os.rename(tempPath, path)
-    if not renamed then
-        os.remove(tempPath)
-        return false, tostring(renameError)
-    end
+    if not recovery.preserve(_ENV, path, damaged) then return false, "recovery copy failed" end
+    if not writeAtomic(path, json, _ENV) then return false, "track notes write failed" end
     return true
 end
 
@@ -117,7 +104,7 @@ end
 ---@param projectName string
 ---@param trackName string
 ---@param text string
-function tracknotes.addNote(projectName, trackName, text)
+local function addNote(projectName, trackName, text)
     if type(trackName) ~= "string" or trackName == ""
         or not utf8text.isWithinLimit(trackName, MAX_TRACK_NAME_LENGTH) then
         return false
@@ -126,7 +113,8 @@ function tracknotes.addNote(projectName, trackName, text)
         or not utf8text.isWithinLimit(text, MAX_NOTE_LENGTH) then
         return false
     end
-    local all = tracknotes.loadAll(projectName)
+    local all, readError, damaged = tracknotes.loadAll(projectName)
+    if readError then return false, readError end
     local currentNotes = type(all[trackName]) == "table" and all[trackName] or {}
     local updatedNotes = {}
     for index, note in ipairs(currentNotes) do updatedNotes[index] = note end
@@ -138,7 +126,11 @@ function tracknotes.addNote(projectName, trackName, text)
     local updatedAll = {}
     for name, notes in pairs(all) do updatedAll[name] = notes end
     updatedAll[trackName] = updatedNotes
-    return tracknotes.saveAll(projectName, updatedAll)
+    return tracknotes.saveAll(projectName, updatedAll, damaged)
+end
+
+function tracknotes.addNote(projectName, trackName, text)
+    return recovery.edit(_ENV, notesFilePath, notesDir, projectName, addNote, trackName, text)
 end
 
 --- Delete a note by persistent id from a specific track. Numeric timestamps
@@ -146,10 +138,11 @@ end
 ---@param projectName string
 ---@param trackName string
 ---@param identifier string|number
-function tracknotes.deleteNote(projectName, trackName, identifier)
+local function deleteNote(projectName, trackName, identifier)
     if type(trackName) ~= "string" then return false end
     if type(identifier) ~= "string" and type(identifier) ~= "number" then return false end
-    local all = tracknotes.loadAll(projectName)
+    local all, readError, damaged = tracknotes.loadAll(projectName)
+    if readError then return false, readError end
     if type(all[trackName]) ~= "table" then return false end
     local kept = {}
     local removed = false
@@ -166,7 +159,11 @@ function tracknotes.deleteNote(projectName, trackName, identifier)
     local updatedAll = {}
     for name, notes in pairs(all) do updatedAll[name] = notes end
     updatedAll[trackName] = kept
-    return tracknotes.saveAll(projectName, updatedAll)
+    return tracknotes.saveAll(projectName, updatedAll, damaged)
+end
+
+function tracknotes.deleteNote(projectName, trackName, identifier)
+    return recovery.edit(_ENV, notesFilePath, notesDir, projectName, deleteNote, trackName, identifier)
 end
 
 -- ── Track name detection ──────────────────────────────────────────────
@@ -259,6 +256,7 @@ end
 -- ── HTML ──────────────────────────────────────────────────────────────
 
 local function buildHTML(projectName, trackName, all)
+    if type(projectName) == "table" then projectName = identity.name(projectName) end
     local displayProject = (projectName == "unsaved_project")
         and L("notes_unsaved_project") or (projectName or "")
     displayProject = escAttr(displayProject)
@@ -312,7 +310,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
   </div>
   <div class="track-row">
     <button type="button" class="nav-btn" aria-label="__PREV_LABEL__" onclick="nav(-1)">&#9664;</button>
-    <input id="trackInput" aria-label="__TRACK_LABEL__" maxlength="__MAX_TRACK_CODE_UNITS__" placeholder="__TRACK_PLACEHOLDER__" value="%s" onchange="switchTrack(this.value.trim())" onkeydown="if(event.key==='Enter'){this.blur();switchTrack(this.value.trim());}">
+    <input id="trackInput" aria-label="__TRACK_LABEL__" maxlength="__MAX_TRACK_CODE_UNITS__" placeholder="__TRACK_PLACEHOLDER__" value="%s" onchange="switchTrack(this.value.trim())" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key==='Enter'){this.blur();switchTrack(this.value.trim());}">
     <button type="button" class="detect-btn" onclick="detect()">__DETECT__</button>
     <button type="button" class="nav-btn" aria-label="__NEXT_LABEL__" onclick="nav(1)">&#9654;</button>
   </div>
@@ -321,7 +319,7 @@ button:focus-visible,input:focus-visible,textarea:focus-visible{outline:2px soli
 <div class="status" id="status" role="status" aria-live="polite"></div>
 <div class="inp-area">
   <textarea id="inp" aria-label="__INPUT_LABEL__" maxlength="__MAX_NOTE_CODE_UNITS__" placeholder="__INPUT_PLACEHOLDER__" rows="1"
-    oninput="resz(this)" onkeydown="if(event.key==='Enter'&&event.metaKey){event.preventDefault();addNote();}"></textarea>
+    oninput="resz(this)" onkeydown="if(!event.isComposing&&event.keyCode!==229&&event.key==='Enter'&&event.metaKey){event.preventDefault();addNote();}"></textarea>
   <button type="button" class="add" id="addBtn" onclick="addNote()">__ADD__</button>
 </div>
 <script>
@@ -333,6 +331,14 @@ var deletionPending = false;
 var maxTrackNameLength = __MAX_TRACK_LENGTH__;
 var maxNoteLength = __MAX_NOTE_LENGTH__;
 function charLength(value){return Array.from(value).length;}
+function confirmContextChange() {
+  if (notePending || deletionPending) {
+    setStatus('__CONTEXT_BUSY_JS__', false);
+    return false;
+  }
+  var input = document.getElementById('inp');
+  return !input.value.trim() || confirm('__CONTEXT_CONFIRM_JS__');
+}
 function post(p){window.webkit.messageHandlers.lesTrackNotes.postMessage(JSON.stringify(p));}
 function escH(s){return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');}
 function resz(el){el.style.height='auto';el.style.height=Math.min(el.scrollHeight,100)+'px';}
@@ -423,6 +429,8 @@ document.getElementById('inp').focus();
         SAVE_FAILED_JS = escSQ(L("notes_save_failed")),
         DELETE_CONFIRM_JS = escSQ(L("notes_delete_confirm")),
         DETECT_FAILED_JS = escSQ(L("tracknotes_detect_failed")),
+        CONTEXT_BUSY_JS = escSQ(L("notes_context_busy")),
+        CONTEXT_CONFIRM_JS = escSQ(L("notes_context_confirm")),
     })
     return string.format(template, displayProject, detectedVal, escSQ(trackName or ""), notesJ, tracksJ)
 end
@@ -435,7 +443,11 @@ end
 
 local function refreshTrack(trackName)
     if not _webview or not _project then return end
-    local all = tracknotes.loadAll(_project)
+    local all, readError = tracknotes.loadAll(_project)
+    if readError then
+        HSMakeAlert(programName, L("notes_load_failed"), true, "warning")
+        return
+    end
     local notes = all[trackName] or {}
     local nj  = escSQ(notesJson(notes))
     local tj  = escSQ(trackListJson(all))
@@ -452,33 +464,50 @@ end
 
 local function refreshView(projectName, preferredTrack)
     if not _webview then return end
-    local all = tracknotes.loadAll(projectName)
+    local all, readError = tracknotes.loadAll(projectName)
+    if readError then
+        HSMakeAlert(programName, L("notes_load_failed"), true, "warning")
+        return
+    end
     local selectedTrack = chooseInitialTrack(all, preferredTrack)
+    local html = buildHTML(projectName, selectedTrack, all)
+    _webview:html(html)
     _project = projectName
     _track = selectedTrack
-    _webview:html(buildHTML(projectName, selectedTrack, all))
 end
 
 --- Open (or focus) the track notes panel.
 function openTrackNotes()
-    local project = _G.trackname or "unsaved_project"
+    local project = identity.current(_ENV)
+    if _webview then notecontext.cancel(_webview) end
+    local all, readError = tracknotes.loadAll(project)
+    if readError then
+        HSMakeAlert(programName, L("notes_load_failed"), true, "warning")
+        return
+    end
 
     if _webview ~= nil then
         if _project ~= project then
-            local detected = detectTrackName()
-            refreshView(project, detected)
+            local currentWebview, previousProject = _webview, _project
+            notecontext.confirm(currentWebview, function()
+                return _webview == currentWebview and _project == previousProject
+            end, function()
+                refreshView(project, detectTrackName())
+            end, function()
+                HSMakeAlert(programName, L("notes_context_failed"), true, "warning")
+            end)
         end
         local w = _webview:hswindow()
         if w then w:focus() end
         return
     end
 
-    local all = tracknotes.loadAll(project)
     _project = project
     _track = chooseInitialTrack(all, detectTrackName())
 
     _uc = hs.webview.usercontent.new("lesTrackNotes")
     _uc:setCallback(function(msg)
+        if not acceptsMessage(msg, _webview) then return end
         if type(msg) ~= "table" then return end
         local body = msg.body
         if type(body) == "string" then
@@ -560,6 +589,7 @@ function openTrackNotes()
     -- always-false, so cleanup never ran and the panel could not be reopened.
     _webview:windowCallback(function(action)
         if action == "closing" and _webview == currentWebview then
+            notecontext.cancel(currentWebview)
             _webview  = nil
             _uc       = nil
             _project  = nil

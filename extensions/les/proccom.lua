@@ -36,38 +36,27 @@ function isLiveFocused()
   return false
 end
 
+local function majorVersion(value)
+  if type(value) ~= "string" and type(value) ~= "number" then return nil end
+  local digits = tostring(value):match("^(%d+)")
+  if not digits then return nil end
+  return math.tointeger(tonumber(digits))
+end
+
 ---@param str string  Path to the Live application bundle
 ---@return number|nil  Major version number
 function getLiveVersion(str)
-  local infoPlistPath = string.format("%s/Contents/Info.plist", str)
-  if ioIsFilePresent(infoPlistPath) == true then
-    local plistTable = hs.plist.read(infoPlistPath)
-    if plistTable ~= nil then
-      -- CFBundleShortVersionString is the human-readable version (e.g. "12.4.0")
-      -- CFBundleVersion may be a large build number in some Live versions
-      local candidate = plistTable["CFBundleShortVersionString"]
-      if candidate == nil then
-        candidate = plistTable["CFBundleVersion"]
-      end
-      -- Let's be charitable and assume two values got mangled but the third was spared
-      if candidate == nil then
-        candidate = plistTable["CFBundleGetInfoString"]
-      end
-      if candidate ~= nil then
-        -- We only care about the major version
-        return tonumber(candidate:match("^(%d+)"), 10)
-      end
+  if type(str) ~= "string" or str:sub(1, 1) ~= "/" then return nil end
+  local infoPlistPath = str .. "/Contents/Info.plist"
+  if ioIsFilePresent(infoPlistPath) then
+    local plist = hs.plist.read(infoPlistPath)
+    if type(plist) == "table" then
+      local version = majorVersion(plist.CFBundleShortVersionString)
+        or majorVersion(plist.CFBundleVersion) or majorVersion(plist.CFBundleGetInfoString)
+      if version then return version end
     end
   end
-  -- Now either Info.plist is missing, unreadable or all possible version keys have
-  -- been tampered with, either way, now just hope they didn't also mangle the bundle
-  -- name... because at this rate, the user probably has much bigger problems.
-  return tonumber(str
-                  :gsub(".*/", "")
-                  :gsub(".app", "")
-                  :gsub("Ableton Live ", "")
-                  :gsub(" Suite", "")
-                 , 10)
+  return majorVersion(str:match("/Ableton Live (%d+)[^/]*%.app$"))
 end
 
 -- Search for a running, preferably in-focus, instance of Live
@@ -202,8 +191,7 @@ function _selectLiveMenuItem(menuItem)
   local hsobj = getLiveHsAppObj()
   if hsobj == nil then return false end
   if hsobj:findMenuItem(menuItem) ~= nil then
-    hsobj:selectMenuItem(menuItem)
-    return true
+    return hsobj:selectMenuItem(menuItem) == true
   else
     local tipValue = strSanitize(getTipValue(menuItem))
     local tipLower = tipValue:lower()  -- hoist out of the loop
@@ -215,8 +203,7 @@ function _selectLiveMenuItem(menuItem)
         if hsobj:findMenuItem(val) ~= nil then
           -- selectMenuItem _is_ case sensitive so we must
           -- pass the value as defined in the table
-          hsobj:selectMenuItem(val)
-          return true
+          return hsobj:selectMenuItem(val) == true
         end
       end
     end
@@ -232,8 +219,7 @@ function _selectLiveMenuItem(menuItem)
       --       different)
       [[(.*)]] .. tipValue .. [[(.*)]]
     if hsobj:findMenuItem(pattern, true) ~= nil then
-      hsobj:selectMenuItem(pattern)
-      return true
+      return hsobj:selectMenuItem(pattern, true) == true
     end
   end
 
@@ -244,7 +230,9 @@ end
 function selectLiveMenuItem(menuItem)
   if _selectLiveMenuItem(menuItem) == false then
     local itemName = getTipValue(menuItem)
-    print(string.format([[selectLiveMenuItem(): Menu item "%s" not found — Live's menu may have changed in this version]], itemName))
-    hs.alert.show(string.format([[%s: メニュー項目 "%s" が見つかりません。Live のバージョンによってメニュー構造が変わった可能性があります。]], programName, itemName), 4)
+    print(string.format([[selectLiveMenuItem(): Menu item "%s" is unavailable or could not be selected]], itemName))
+    hs.alert.show(string.format([[%s: メニュー項目 "%s" を選択できませんでした。Live の状態とメニューを確認してください。]], programName, itemName), 4)
+    return false
   end
+  return true
 end

@@ -15,7 +15,11 @@ local function startupOn(macOSVersion, liveVersion)
             assert(loadfile("extensions/les/globals/constants.lua", "t", environment))()
         end
     end
+    local major, minor = macOSVersion:match("^(%d+)%.(%d+)")
     environment.hs = {
+        host = { operatingSystemVersion = function()
+            return {major = tonumber(major), minor = tonumber(minor), patch = 0}
+        end },
         processInfo = { bundleID = "org.les.Live-Enhancement-Suite-Custom" },
         dockIcon = noop,
         menuIcon = noop,
@@ -28,10 +32,9 @@ local function startupOn(macOSVersion, liveVersion)
             find = function() return { allWindows = function() return {} end } end,
         },
     }
-    environment.ShellExec = function(command)
-        assert.are.equal("sw_vers -productVersion", command)
-        return { stdout = macOSVersion }
-    end
+    environment.ScriptUserResourcesPath = "/virtual/les/resources"
+    environment.VersionFile = "version.txt"
+    environment.strJoinPaths = function(dir, file) return dir .. "/" .. file end
     environment.settingsManager = {
         init = noop,
         parse = noop,
@@ -39,7 +42,7 @@ local function startupOn(macOSVersion, liveVersion)
         writeVal = function(_, key, value) settingWrites[key] = value end,
     }
     environment.L = function(key)
-        if key == "version_fail" then return "%s supports %s to %s; current %s; %s %s" end
+        if key == "version_fail" then return "%s supports %s to %s; current %s; %s" end
         return key
     end
     environment.HSMakeAlert = function(title, message)
@@ -58,20 +61,18 @@ local function startupOn(macOSVersion, liveVersion)
     environment.io = {
         open = function()
             return {
-                lines = function()
-                    local pending = true
-                    return function()
-                        if pending then pending = false; return environment.programVersion end
-                    end
+                read = function(_, format)
+                    assert.are.equal("*l", format)
+                    return environment.programVersion
                 end,
+                close = function() return true end,
             }
         end,
-        close = noop,
     }
     environment.panicExit = function(message) error(message) end
 
     assert(loadfile("extensions/les/module.lua", "t", environment))()
-    environment.module:init()
+    assert.is_true(environment.module:init())
     return alerts, queries, settingWrites, environment
 end
 

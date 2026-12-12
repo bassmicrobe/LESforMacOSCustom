@@ -31,7 +31,10 @@ local function makeRecommendHs(screenFrame, failWebviewCreation)
         new = function()
             local instance = {}
             function instance:setCallback(callback)
-                self.callback = callback
+                local index = #state.webviews + 1
+                self.callback = function(msg)
+                    callback({webView = state.webviews[index], frameInfo = {mainFrame = true, securityOrigin = {protocol = "", host = ""}}, body = msg.body})
+                end
                 return self
             end
             state.usercontents[#state.usercontents + 1] = instance
@@ -48,6 +51,7 @@ local function makeRecommendHs(screenFrame, failWebviewCreation)
             function instance:windowTitle(value) self.title = value return self end
             function instance:allowTextEntry() return self end
             function instance:html(value) self.htmlValue = value return self end
+            function instance:navigationCallback(callback) self.navigation = callback return self end
             function instance:windowCallback(callback) self.closeCallback = callback return self end
             function instance:deleteOnClose() return self end
             function instance:show() return self end
@@ -75,6 +79,7 @@ local function makeNamegenHs()
             new = function(callback)
                 local instance = { callback = callback, choiceUpdates = {}, deleted = false }
                 function instance:placeholderText(value) self.placeholder = value return self end
+                function instance:invalidCallback(fn) self.onInvalid = fn; return self end
                 function instance:choices(value)
                     self.choiceUpdates[#self.choiceUpdates + 1] = value
                     return self
@@ -86,7 +91,11 @@ local function makeNamegenHs()
                 return instance
             end,
         },
-        pasteboard = { setContents = function(value) state.clipboard = value end },
+        pasteboard = { setContents = function(value)
+            if state.rejectCopy then return false end
+            state.clipboard = value
+            return true
+        end },
     }
     return hs, state
 end
@@ -120,6 +129,51 @@ describe("AI UI asynchronous request lifecycle", function()
         rawset(_G, "uiLanguage", originalUiLanguage)
     end)
 
+    it("waits for the recommendation document before starting its initial request", function()
+        local openai = makeOpenAIHarness()
+        local hs, ui = makeRecommendHs()
+        package.preload["ai.openai"] = function() return openai.module end
+        package.preload["tracking.pluginstats"] = function()
+            return { getAll = function() return {} end }
+        end
+        rawset(_G, "hs", hs)
+
+        require("ai.recommend").open("warm pads")
+        local view = ui.webviews[1]
+        assert.are.equal(0, #openai.requests)
+        assert.are.equal(0, #view.evaluations)
+        assert.is_function(view.navigation)
+        view.navigation("didStartProvisionalNavigation")
+        assert.are.equal(0, #openai.requests)
+        view.navigation("didFinishNavigation")
+        assert.are.equal(1, #openai.requests)
+        assert.matches("warm pads", openai.requests[1][2].content, 1, true)
+        openai.callbacks[1]("fast response", nil)
+        assert.matches("fast response", view.evaluations[#view.evaluations], 1, true)
+        view.navigation("didFinishNavigation")
+        assert.are.equal(1, #openai.requests)
+    end)
+
+    it("does not start an initial request for a closed recommendation document", function()
+        local openai = makeOpenAIHarness()
+        local hs, ui = makeRecommendHs()
+        package.preload["ai.openai"] = function() return openai.module end
+        package.preload["tracking.pluginstats"] = function()
+            return { getAll = function() return {} end }
+        end
+        rawset(_G, "hs", hs)
+
+        local recommend = require("ai.recommend")
+        recommend.open()
+        local closedView = ui.webviews[1]
+        closedView.closeCallback("closing")
+        recommend.open()
+        closedView.navigation("didFinishNavigation")
+        assert.are.equal(0, #openai.requests)
+        ui.webviews[2].navigation("didFinishNavigation")
+        assert.are.equal(1, #openai.requests)
+    end)
+
     it("focuses an existing recommendation panel and drops stale replies after a real close", function()
         local openai = makeOpenAIHarness()
         local hs, ui = makeRecommendHs()
@@ -132,6 +186,7 @@ describe("AI UI asynchronous request lifecycle", function()
         local recommend = require("ai.recommend")
         recommend.open()
         local firstView = ui.webviews[1]
+        firstView.navigation("didFinishNavigation")
         local firstContent = ui.usercontents[1]
         assert.are.equal(1, #openai.callbacks)
 
@@ -151,6 +206,7 @@ describe("AI UI asynchronous request lifecycle", function()
         firstView.closeCallback("closing")
         recommend.open()
         local secondView = ui.webviews[2]
+        secondView.navigation("didFinishNavigation")
         assert.are.equal(3, #openai.callbacks)
         local evaluationsBeforeStaleReply = #secondView.evaluations
 
@@ -159,6 +215,8 @@ describe("AI UI asynchronous request lifecycle", function()
 
         openai.callbacks[3]("fresh result", nil)
         assert.matches("fresh result", secondView.evaluations[#secondView.evaluations], 1, true)
+        firstContent.callback({body = {action = "ask", extra = "too late"}})
+        assert.are.equal(3, #openai.requests)
     end)
 
     it("keeps recommendation input until success and exposes a busy state", function()
@@ -220,6 +278,7 @@ describe("AI UI asynchronous request lifecycle", function()
         rawset(_G, "hs", hs)
 
         require("ai.recommend").open()
+        ui.webviews[1].navigation("didFinishNavigation")
         openai.callbacks[1]("initial result", nil)
         ui.usercontents[1].callback({ body = { action = "ask", extra = string.rep("x", 4001) } })
 
@@ -262,6 +321,33 @@ describe("AI UI asynchronous request lifecycle", function()
         assert.are.equal(1, #cancelledChooser.choiceUpdates)
     end)
 
+    it("reports clipboard failure, accepts only current suggestions and allows retry", function()
+        local openai = makeOpenAIHarness()
+        local hs, ui = makeNamegenHs()
+        local alerts = {}
+        package.preload["ai.openai"] = function() return openai.module end
+        package.preload["tracking.pluginstats"] = function() return {getAll = function() return {} end} end
+        rawset(_G, "hs", hs)
+        rawset(_G, "HSMakeAlert", function(_,message) alerts[#alerts+1]=message end)
+        local namegen = require("ai.namegen")
+        namegen.open()
+        openai.callbacks[1]("Name (description)",nil)
+        local chooser = ui.choosers[1]
+        ui.rejectCopy = true
+        chooser.callback(chooser.choiceUpdates[2][1])
+        assert.matches("コピーできません",alerts[1],1,true)
+        assert.is_nil(ui.clipboard)
+        ui.rejectCopy = false
+        namegen.open()
+        openai.callbacks[2]("New Name (description)",nil)
+        local latest = ui.choosers[2]
+        chooser.callback(chooser.choiceUpdates[2][1])
+        assert.is_nil(ui.clipboard)
+        latest.callback(latest.choiceUpdates[2][1])
+        assert.are.equal("New Name",ui.clipboard)
+        assert.matches("コピーしました",alerts[2],1,true)
+    end)
+
     it("does not copy loading, error, or empty-result state rows as generated names", function()
         local openai = makeOpenAIHarness()
         local hs, ui = makeNamegenHs()
@@ -274,18 +360,22 @@ describe("AI UI asynchronous request lifecycle", function()
         local namegen = require("ai.namegen")
         namegen.open()
         local firstChooser = ui.choosers[1]
+        assert.is_false(firstChooser.choiceUpdates[1][1].valid)
+        assert.is_function(firstChooser.onInvalid)
         firstChooser.callback(firstChooser.choiceUpdates[1][1])
         assert.is_nil(ui.clipboard)
 
         openai.callbacks[1](nil, "network error")
         firstChooser.callback(firstChooser.choiceUpdates[2][1])
         assert.is_nil(ui.clipboard)
+        assert.is_true(firstChooser.deleted)
 
         namegen.open()
         local secondChooser = ui.choosers[2]
         openai.callbacks[2]("\n", nil)
         secondChooser.callback(secondChooser.choiceUpdates[2][1])
         assert.is_nil(ui.clipboard)
+        assert.is_true(secondChooser.deleted)
     end)
 
     it("uses the selected language for recommendation and name-generation prompts", function()
@@ -299,6 +389,7 @@ describe("AI UI asynchronous request lifecycle", function()
         local recommendHs, recommendUI = makeRecommendHs()
         rawset(_G, "hs", recommendHs)
         require("ai.recommend").open()
+        recommendUI.webviews[1].navigation("didFinishNavigation")
         assert.matches("respond in English", openai.requests[1][1].content, 1, true)
         assert.are.equal("AI Plugin Suggestions", recommendUI.webviews[1].title)
         assert.matches('<html lang="en">', recommendUI.webviews[1].htmlValue, 1, true)
@@ -323,6 +414,7 @@ describe("AI UI asynchronous request lifecycle", function()
         local recommendHs, recommendUI = makeRecommendHs()
         rawset(_G, "hs", recommendHs)
         require("ai.recommend").open()
+        recommendUI.webviews[1].navigation("didFinishNavigation")
         openai.callbacks[1](nil, upstreamError)
         local recommendationScript = recommendUI.webviews[1].evaluations[#recommendUI.webviews[1].evaluations]
         assert.matches("Could not get a response from AI", recommendationScript, 1, true)

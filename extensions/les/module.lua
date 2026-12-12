@@ -51,70 +51,36 @@ function module.init(self)
 
   -- Step 2: Get values of globals that are unlikely to change
   ---------------------------------------------------------------------
-  local function getMacOSVersion()
-    local function getDots(str)
-      local ctr = 0
-      for _ in str:gmatch('[.]') do
-        ctr = ctr + 1
-      end
-      return ctr
+  local version = hs.host and hs.host.operatingSystemVersion()
+  local macOSVersion = version and tonumber(version.major)
+  -- Compare only the major version, but keep the minor release for diagnostics
+  -- and compatibility with scripts that read module.macOSVersion.
+  local minor = version and tonumber(version.minor)
+  local displayVersion = macOSVersion and minor and string.format("%d.%d", macOSVersion, minor)
+  self.macOSVersion = tonumber(displayVersion) or macOSVersion
+
+  -- Step 3: Give directions, but never reset the user's privacy decision.
+  if not hs.accessibilityState() then
+    local pane = macOSVersion and macOSVersion < 13 and
+      "accessibility_system_preferences" or "accessibility_system_settings"
+    HSMakeAlert(programName, string.format(L("accessibility_alert"), programName, L(pane)), true, "critical")
+    if not os.execute("/usr/bin/open 'x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility'") then
+      print("[startup] Accessibility pane could not be opened; use the displayed instructions")
     end
-    local stdout = tostring(ShellExec("sw_vers -productVersion")["stdout"])
-    while getDots(stdout) > 1 do
-      stdout = stdout:sub(1, -2)
-    end
-    return tonumber(stdout)
-  end
-
-  self["macOSVersion"] = getMacOSVersion()
-  local macOSVersion   = self["macOSVersion"]
-
-  -- Step 3: Check if we have access to the necessary APIs we need
-  ---------------------------------------------------------------------
-  if hs.accessibilityState() == false then
-    -- Attempt at mitigating https://github.com/Hammerspoon/hammerspoon/issues/3301
-    ShellExec("tccutil reset Accessibility " .. strQuote(programBundle))
-
-    -- macOS Ventura has introduced an *i n n o v a t i v e* redesign
-    -- of the System Preferences (now called "System Settings") app
-    -- It's broken a few things. We need to catch up. It just works (right?) :3
-    local asyNavPath = nil
-    if macOSVersion > 12 then
-      asyNavPath = L("accessibility_system_settings")
-    else
-      asyNavPath = L("accessibility_system_preferences")
-    end
-
-    HSMakeAlert(
-      programName,
-      string.format(L("accessibility_alert"), programName, asyNavPath),
-      true, "critical"
-    )
-
-    -- Yes, there's more *i n n o v a t i o n* done here, the older method of
-    -- calling the Accessibility menu has been broken
-    --
-    -- You'll be greeted with "AppleEvent handler failed. number -10000" without
-    -- the fix
-    if macOSVersion > 12 then
-      os.execute("open x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-    else
-      hs.osascript.applescript([[
-        tell application "System Preferences"
-          reveal anchor "Privacy_Accessibility" of pane id "com.apple.preference.security"
-          activate
-        end tell
-      ]])
-    end
-
-    -- Terminate the program
     os.exit()
+    return false
   end
 
   -- Step 4: Load settings
   ---------------------------------------------------------------------
-  settingsManager:init()
-  settingsManager:parse()
+  if settingsManager:init() == false then
+    panicExit(L("settings_load_failed"))
+    return false
+  end
+  if settingsManager:parse() == false then
+    panicExit(L("settings_write_failed_alert"))
+    return false
+  end
   -- Map to values to global keys
   -- TODO: Get rid of this once all values are queried with getVal
   settingsManager:map()
@@ -123,149 +89,61 @@ function module.init(self)
   ---------------------------------------------------------------------
 
   if _G.checksanity == 1 then
-    -- Step 5.1: Check if we're using a validated version of macOS
-    local function pushVersionFailAlert(progName, minVer, maxVer, curVer)
-      HSMakeAlert(programName, string.format(L("version_fail"), programName, minVer, maxVer, curVer, progName, programBugTracker), true, "critical")
+    local function checkVersion(name, minimum, maximum, detected, display)
+      if detected and detected >= minimum and detected <= maximum then return true end
+      local current = name .. " " .. (display or detected or L("version_unknown"))
+      local message = string.format(L("version_fail"), programName, name .. " " .. minimum,
+        name .. " " .. maximum, current, programBugTracker)
+      HSMakeAlert(programName, message, true, "warning")
+      return false
     end
 
-    -- If alert is pushed due to failed check, offer the user the option to
-    -- disable it by setting checksanity for them
-    local isAlertPushed = false
-
-    if macOSVersion == nil
-      or macOSVersion < programMinTarget
-      or programMaxTarget + 0.99 < macOSVersion
-    then
-      pushVersionFailAlert(
-        "macOS",
-        string.format("macOS %d", programMinTarget),
-        string.format("macOS %d", programMaxTarget),
-        (function()
-          if macOSVersion == nil then
-            return "an unknown version of macOS"
-          else
-            return string.format("macOS %s", macOSVersion)
-          end
-        end)())
-        isAlertPushed = true
-    else
-      print(string.format("initModule(): %s is running on macOS %s", programName, macOSVersion))
+    local function installedLiveVersion()
+      local live = getLiveHsAppObj()
+      if live then return getLiveVersion(live:path()) end
+      -- Use Launch Services for renamed or non-Suite installations. Keep the
+      -- conventional path fallback if the bundle has not been registered yet.
+      local registered = getLiveVersion(hs.application.pathForBundleID(targetBundle))
+      if registered then return registered end
+      for major = targetMaxVersion, targetMinVersion, -1 do
+        local path = string.format("/Applications/Ableton Live %d Suite.app/Contents/MacOS/Live", major)
+        if ioIsFilePresent(path) then return major end
+      end
+      return nil
     end
 
-    -- Step 5.2: Check if we're using a validated _major_ version of Live
-    local liveVersion = nil
-    local liveObj = getLiveHsAppObj()
-
-    if liveObj ~= nil then
-      -- The person could be running the Live bundle from a non-standard directory
-      -- but we grant benefit of the doubt to an already running instance
-      liveVersion = getLiveVersion(liveObj:path())
-      if liveVersion == nil
-        or liveVersion < targetMinVersion
-        or targetMaxVersion < liveVersion
-      then
-        pushVersionFailAlert(
-          "Live",
-          string.format("Live %d", targetMinVersion),
-          string.format("Live %d", targetMaxVersion),
-          (function()
-            if liveVersion == nil then
-              return "an unknown version of Live"
-            else
-              return string.format("Live %d", liveVersion)
-            end
-          end)()
-        )
-        isAlertPushed = true
-      else
-        print(string.format("initModule(): Detected Live %d is already running", liveVersion))
-      end
-    else
-      -- There isn't a running instance of Live, so we have to now go seek it out.
-      -- We will only check /Applications as searching the entire system is obtrusive
-      -- and unnecessary for a basic sanity check.
-      local foundValidLiveVersion = false
-      for idx=1,20 do
-        local pathString = string.format([[/Applications/Ableton Live %d Suite.app/Contents/MacOS/Live]], idx)
-        if ioIsFilePresent(pathString) then
-          liveVersion = idx
-          foundValidLiveVersion = liveVersion >= targetMinVersion and liveVersion <= targetMaxVersion
-        end
-        if foundValidLiveVersion == true then
-          break
-        end
-      end
-      if foundValidLiveVersion == false then
-        pushVersionFailAlert(
-          "Live",
-          string.format("Live %d", targetMinVersion),
-          string.format("Live %d", targetMaxVersion),
-          (function()
-            if liveVersion == nil then
-              return "an unknown version of Live (or is not installed at all)"
-            else
-              return string.format("Live %d", liveVersion)
-            end
-          end)()
-        )
-      else
-        print(string.format("initModule(): Detected Live %d installation at /Applications/Ableton Live %d Suite.app",
-                            liveVersion, liveVersion))
-      end
-    end
-
-    -- Step 5.3: Offer the user the ability to disable sanity checking
-    if isAlertPushed == true then
-      if HSMakeQuery(programName, L("version_disable_query"), "critical") == true then
-        settingsManager:writeVal("checksanity", "0")
-      end
+    local osOK = checkVersion("macOS", programMinTarget, programMaxTarget, macOSVersion, displayVersion)
+    local liveOK = checkVersion("Live", targetMinVersion, targetMaxVersion, installedLiveVersion())
+    if (not osOK or not liveOK) and HSMakeQuery(programName, L("version_disable_query"), "critical")
+      and not settingsManager:writeVal("checksanity", "0") then
+      HSMakeAlert(programName, L("settings_write_failed_alert"), true, "warning")
     end
   end
 
   -- Step 6: First time setup
   ---------------------------------------------------------------------
 
-  -- TODO: Make this procedural
-  if ioIsFilePresent(GetDataPath("resources/firstrun.txt")) == false then
-    ShellCreateDirectory(ScriptUserResourcesPath)
-    ShellCreateEmptyFile(strJoinPaths(ScriptUserResourcesPath, StrictTimeModifier))
-    ShellCopy(GetBundleAssetsPath(MenuConfigFile), ScriptUserPath .. PATH_DELIMITER)
-    ShellCopy(GetBundleAssetsPath("readmejingle.ini"), ScriptUserPath .. PATH_DELIMITER)
-
-    ShellCreateEmptyFile(strJoinPaths(ScriptUserResourcesPath, FirstRun))
-  end
-
-  -- Step 7: Migrate if we're upgrading from a lower version of LES
-  ---------------------------------------------------------------------
-  local function setCurVersion()
-    ShellOverwriteFile(programVersion, strJoinPaths(ScriptUserResourcesPath, VersionFile))
-  end
-
-  local function testCurVersion()
-    local filepath = GetDataPath("resources/version.txt")
-    local filehandle = io.open(filepath, "r")
-    if filehandle ~= nil then
-      local versionarr = {}
-      for line in filehandle:lines() do
-        table.insert(versionarr, line);
-      end
-      io.close(filehandle)
-      -- An empty version.txt must read as "version mismatch", not crash
-      if versionarr[1] == nil then
-        return false
-      end
-      -- Plain find: programVersion contains dots which are Lua pattern magic
-      return string.find(versionarr[1], programVersion, 1, true) ~= nil
-    else
-      setCurVersion()
-      return true
+  if not ioIsFilePresent(GetDataPath("resources/firstrun.txt")) then
+    local strict = strJoinPaths(ScriptUserResourcesPath, StrictTimeModifier)
+    local marker = strJoinPaths(ScriptUserResourcesPath, FirstRun)
+    if not ShellCreateDirectory(ScriptUserResourcesPath)
+      or not testmenuconfig(true)
+      or (not ioIsFilePresent(strict) and not ShellCreateEmptyFile(strict))
+      or not ShellCreateEmptyFile(marker) then
+      panicExit(L("startup_files_failed"))
+      return false
     end
   end
 
-  if testCurVersion() == false then
-    ShellCopy(strJoinPaths(BundleResourcePath, "jumpstart.lua"), GetDataPath("init.lua"))
-    setCurVersion()
-    print("initModule(): upgraded init.lua present in home directory")
-    hs.reload()
+  -- LESmain already offers a backed-up jumpstart repair. A version marker
+  -- mismatch must not override the user's decision to keep a custom init.lua.
+  local path = strJoinPaths(ScriptUserResourcesPath, VersionFile)
+  local file, _, err = io.open(path, "r")
+  local current = file and file:read("*l")
+  if (file and not file:close()) or (not file and err ~= 2) then
+    print("[startup] could not read version marker; leaving it unchanged")
+  elseif current ~= programVersion and not ShellOverwriteFile(programVersion, path) then
+    print("[startup] could not update version marker")
   end
+  return true
 end

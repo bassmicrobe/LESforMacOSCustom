@@ -213,6 +213,7 @@ describe("IO utilities", function()
             fileToTable(testFile, result)
             assert.are.equal(3, #result)
             assert.are.equal("alpha", result[1])
+            if lfs_ok then assert.are.equal("rw-------", lfs.attributes(testFile, "permissions")) end
         end)
     end)
 end)
@@ -240,6 +241,29 @@ describe("File operation helpers", function()
     end)
 
     describe("ShellOverwriteFile", function()
+        it("retains the previous file if closing the new output fails", function()
+            local f = assert(io.open(dstFile, "w"))
+            assert(f:write("saved"))
+            assert(f:close())
+            local env = setmetatable({
+                io = {open = function(path, mode)
+                    local output = assert(io.open(path, mode))
+                    return {
+                        write = function(_, data) return output:write(data) end,
+                        flush = function() return output:flush() end,
+                        close = function() output:close(); return nil, "disk full" end,
+                    }
+                end},
+            }, {__index = _G})
+            assert(loadfile("extensions/les/helpers.lua", "t", env))()
+            local result = env.ShellOverwriteFile("partial", dstFile)
+            local saved = assert(io.open(dstFile, "r"))
+            local data = saved:read("*a")
+            assert(saved:close())
+            assert.are.equal("saved", data)
+            assert.is_false(result)
+        end)
+
         it("should write content to file", function()
             ShellOverwriteFile("hello world", dstFile)
             local f = io.open(dstFile, "r")
@@ -270,6 +294,39 @@ describe("File operation helpers", function()
     end)
 
     describe("ShellCopy", function()
+        it("does not chmod a link or spawn chmod for already-private files", function()
+            local calls = 0
+            local env = setmetatable({
+                os = { execute = function() calls = calls + 1; return true end },
+                hs = {fs = {symlinkAttributes = function(path)
+                    if path == dstFile then return {mode="file", nlink=1, permissions="rw-------"} end
+                    if path == srcFile then return {mode="file", nlink=1, permissions="rw-r--r--"} end
+                    return {mode="link"}
+                end}},
+            }, {__index = _G})
+            assert(loadfile("extensions/les/helpers.lua", "t", env))()
+            assert.is_true(env.SetSecureFileMode(dstFile))
+            assert.are.equal(0, calls)
+            assert.is_false(env.SetSecureFileMode(testDir .. "/link"))
+            assert.are.equal(0, calls)
+            assert.is_true(env.SetSecureFileMode(srcFile))
+            assert.are.equal(1, calls)
+        end)
+
+        it("retains an existing backup when owner-only access cannot be set", function()
+            ShellOverwriteFile("new data", srcFile)
+            ShellOverwriteFile("previous backup", dstFile)
+            local env = setmetatable({}, {__index = _G})
+            assert(loadfile("extensions/les/helpers.lua", "t", env))()
+            env.SetSecureFileMode = function() return false end
+            local copied = env.ShellCopy(srcFile, dstFile, true)
+            local backup = assert(io.open(dstFile, "r"))
+            local contents = backup:read("*a")
+            assert(backup:close())
+            assert.are.equal("previous backup", contents)
+            assert.is_false(copied)
+        end)
+
         it("should copy file contents", function()
             ShellOverwriteFile("copy test data", srcFile)
             assert.is_true(ShellCopy(srcFile, dstFile))

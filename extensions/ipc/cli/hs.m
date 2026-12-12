@@ -26,11 +26,13 @@
 @import CoreFoundation ;
 @import Darwin.sysexits ;
 #include <editline/readline.h>
+#include <sys/stat.h>
+#import "LESWatcher.h"
+#import "../../../Hammerspoon/LESLocalization.h"
 
-// static NSString          *defaultPortName = @"hsCommandLine" ;
-static NSString          *defaultPortName = @"Hammerspoon" ;
+static NSString *const defaultPortName = @LES_HOST_BUNDLE_ID;
 static CFTimeInterval    defaultTimeout   = 4.0 ;
-static const CFStringRef hammerspoonBundle = CFSTR("org.les.Live-Enhancement-Suite") ;
+static const CFStringRef hammerspoonBundle = CFSTR(LES_HOST_BUNDLE_ID) ;
 
 @class HSClient ;
 
@@ -69,17 +71,17 @@ static HSClient          *core = nil ;
 @property BOOL             useColors ;
 @property BOOL             autoReconnect ;
 @property int              exitCode ;
+@property (nonatomic, strong, readonly) dispatch_semaphore_t ready;
 
 - (BOOL)registerWithRemote ;
 @end
 
-static CFDataRef localPortCallback(__unused CFMessagePortRef local, SInt32 msgid, CFDataRef data, void *info) {
-    HSClient  *self   = (__bridge HSClient *)info ;
-
-    CFIndex maxSize = CFDataGetLength(data) ;
-    char  *responseCString = malloc((size_t)maxSize) ;
-
-    CFDataGetBytes(data, CFRangeMake(0, maxSize), (UInt8 *)responseCString ) ;
+// CFMessagePort releases the returned reply. The input is valid during the callback.
+static CFDataRef localPortCallback(__unused CFMessagePortRef local, SInt32 msgid, CFDataRef data, void *info) CF_RETURNS_RETAINED {
+    if (!info || !data) return NULL;
+    HSClient *self = (__bridge HSClient *)info;
+    CFIndex maxSize = CFDataGetLength(data);
+    const UInt8 *responseCString = CFDataGetBytePtr(data);
 
     BOOL isStdOut = (msgid < 0) ? NO : YES ;
     NSString *outputColor ;
@@ -91,7 +93,7 @@ static CFDataRef localPortCallback(__unused CFMessagePortRef local, SInt32 msgid
         default:            outputColor = self.colorError ;
     }
     fprintf((isStdOut ? stdout : stderr), "%s", outputColor.UTF8String) ;
-    fwrite(responseCString, 1, (size_t)maxSize, (isStdOut ? stdout : stderr)) ;
+    if (maxSize && responseCString) fwrite(responseCString, 1, (size_t)maxSize, isStdOut ? stdout : stderr);
     fprintf((isStdOut ? stdout : stderr), "%s", self.colorReset.UTF8String) ;
 //     fprintf((isStdOut ? stdout : stderr), "\n") ;
 
@@ -100,9 +102,7 @@ static CFDataRef localPortCallback(__unused CFMessagePortRef local, SInt32 msgid
     // this would end up being a noop
     if (msgid == MSGID_CONSOLE) printf("%s", self.colorInput.UTF8String) ;
 
-    free(responseCString) ;
-
-    return CFStringCreateExternalRepresentation(NULL, CFSTR("check"), kCFStringEncodingUTF8, 0) ; ;
+    return CFStringCreateExternalRepresentation(NULL, CFSTR("check"), kCFStringEncodingUTF8, 0);
 }
 
 static const char *portError(SInt32 code) {
@@ -134,6 +134,7 @@ static const char *portError(SInt32 code) {
         _recvTimeout   = 4.0 ;
         _exitCode      = EX_TEMPFAIL ; // until the thread is actually ready
         _autoReconnect = NO ;
+        _ready = dispatch_semaphore_create(0);
     }
     return self ;
 }
@@ -153,7 +154,8 @@ static const char *portError(SInt32 code) {
         _remotePort = CFMessagePortCreateRemote(NULL, (__bridge CFStringRef)_remoteName) ;
         if (!_remotePort) {
             fprintf(stderr, "error: can't access Hammerspoon message port %s; is it running with the ipc module loaded?\n", _remoteName.UTF8String) ;
-            _exitCode = EX_UNAVAILABLE ;
+            self.exitCode = EX_UNAVAILABLE;
+            dispatch_semaphore_signal(_ready);
             [self cancel] ;
             return ;
         }
@@ -167,10 +169,11 @@ static const char *portError(SInt32 code) {
             Boolean error = false ;
             _localPort = CFMessagePortCreateLocal(NULL, (__bridge CFStringRef)_localName, localPortCallback, &ctx, &error) ;
 
-            if (error) {
+            if (error || !_localPort) {
                 NSString *errorMsg = _localPort ? [NSString stringWithFormat:@"%@ port name already in use", _localName] : @"failed to create new local port" ;
                 fprintf(stderr, "error: %s\n", errorMsg.UTF8String) ;
-                _exitCode = EX_UNAVAILABLE ;
+                self.exitCode = EX_UNAVAILABLE;
+                dispatch_semaphore_signal(_ready);
                 [self cancel] ;
                 return ;
             }
@@ -181,7 +184,8 @@ static const char *portError(SInt32 code) {
                 CFRelease(runLoop) ;
             } else {
                 fprintf(stderr, "unable to create runloop source for local port\n") ;
-                _exitCode = EX_UNAVAILABLE ;
+                self.exitCode = EX_UNAVAILABLE;
+                dispatch_semaphore_signal(_ready);
                 [self cancel] ;
                 return ;
             }
@@ -192,7 +196,8 @@ static const char *portError(SInt32 code) {
             [[NSRunLoop currentRunLoop] addTimer:keepAlive forMode:NSDefaultRunLoopMode] ;
 
             BOOL keepRunning = YES ;
-            _exitCode = EX_OK ;
+            self.exitCode = EX_OK;
+            dispatch_semaphore_signal(_ready);
             while(keepRunning && ([[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate distantFuture]])) {
                 if (_exitCode != EX_OK)  {
                     keepRunning = NO ;
@@ -203,7 +208,8 @@ static const char *portError(SInt32 code) {
             [self unregisterWithRemote] ;
             if (keepAlive.valid) [keepAlive invalidate] ;
         } else {
-            _exitCode = EX_UNAVAILABLE ;
+            self.exitCode = EX_UNAVAILABLE;
+            dispatch_semaphore_signal(_ready);
             [self cancel] ;
             return ;
         }
@@ -370,11 +376,7 @@ static const char *portError(SInt32 code) {
 @end
 
 static char *dupstr (const char* s) {
-  char *r;
-
-  r = (char*) malloc ((strlen (s) + 1));
-  strcpy (r, s);
-  return (r);
+  return s ? strdup(s) : NULL;
 }
 
 static char *hs_completion_generator(const char* text, int state) {
@@ -420,11 +422,30 @@ static char** hs_completion(const char * text , __unused int start,  __unused in
     return rl_completion_matches ((const char*)text, &hs_completion_generator) ;
 }
 
+// Use the same configuration directory as the host, never the current
+// shell directory for an ambiguous relative override.
+static NSString *historyFile(id enabled, id config) {
+    if (![enabled isKindOfClass:NSNumber.class] || ![enabled boolValue]) return nil;
+    NSString *candidate = config ?: @"~/.les/init.lua";
+    if (![candidate isKindOfClass:NSString.class] || [candidate hasSuffix:@"/"] ||
+        [candidate rangeOfString:@"\0"].location != NSNotFound) return nil;
+    NSString *path = candidate.stringByStandardizingPath;
+    if (!path.isAbsolutePath || [path.lastPathComponent isEqualToString:@".cli.history"]) return nil;
+    return [path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@".cli.history"];
+}
+
+static BOOL historyAccessible(NSString *path) {
+    struct stat info;
+    if (lstat(path.fileSystemRepresentation, &info) != 0) return errno == ENOENT;
+    return S_ISREG(info.st_mode) && info.st_nlink == 1 && info.st_uid == geteuid();
+}
+
 static void printUsage(const char *cmd) {
     printf("\n") ;
     printf("usage: %s [arguments] [file]\n", cmd) ;
     printf("\n") ;
-    printf("    -A         Auto launch Hammerspoon if it is not currently running.  The default behavior is to prompt the user for confirmation before launching.\n") ;
+    printf("    -A         Auto launch Live Enhancement Suite Custom if not running. By default, ask first.\n") ;
+    printf("    -a         Exit without a prompt if Live Enhancement Suite Custom is not running.\n") ;
     printf("    -c cmd     Specifies a Hammerspoon command to execute. May be specified more than once and commands will be executed in the order they appear. Disables colorized output unless -N is present. Disables interactive mode unless -i is present. If -i is present or if stdin is a pipe, these commands will be executed first.\n") ;
     printf("    -C         Enable print cloning from the Hammerspoon Console to this instance. Disables -P.\n") ;
     printf("    -h         Displays this help and exits.\n") ;
@@ -449,6 +470,17 @@ void sigint_handler(__unused int signo) {
     exit(4) ;
 }
 
+static NSMutableData *readCommand(FILE *stream) {
+    NSMutableData *data = [NSMutableData data];
+    char buffer[BUFSIZ];
+    size_t count;
+    do {
+        count = fread(buffer, 1, sizeof buffer, stream);
+        if (count) [data appendBytes:buffer length:count];
+    } while (count == sizeof buffer);
+    return ferror(stream) || !feof(stream) ? nil : data;
+}
+
 int main()
 {
     int exitCode = 0 ;
@@ -470,6 +502,7 @@ int main()
         NSMutableArray<NSString *> *preRun     = nil ;
 
         NSArray<NSString *> *args = [[NSProcessInfo processInfo] arguments] ;
+        if (args.count == 2 && [args[1] isEqualToString:@"--watch-live"]) return LESWatchLive();
         NSUInteger idx   = 1 ; // skip command name
 
         BOOL seenColors      = NO ;
@@ -562,10 +595,10 @@ int main()
             BOOL launchHS = autoLaunch ;
             if (!autoLaunch) {
                 NSAlert *alert = [[NSAlert alloc] init] ;
-                [alert addButtonWithTitle:@"Launch"] ;
-                [alert addButtonWithTitle:@"Cancel"] ;
-                alert.messageText = @"Hammerspoon is not running" ;
-                alert.informativeText = @"Hammerspoon is not running. Would you like to launch it now?" ;
+                [alert addButtonWithTitle:LESLocalized(@"Launch", @"起動")];
+                [alert addButtonWithTitle:LESLocalized(@"Cancel", @"キャンセル")];
+                alert.messageText = LESLocalized(@"Live Enhancement Suite Custom is not running", @"Live Enhancement Suite Custom は起動していません");
+                alert.informativeText = LESLocalized(@"Launch it now?", @"今すぐ起動しますか？");
 
                 NSString *imagePath = @"";
                 NSURL *url = [[NSWorkspace sharedWorkspace] URLForApplicationWithBundleIdentifier:(__bridge NSString *)hammerspoonBundle];
@@ -582,20 +615,27 @@ int main()
                 [[NSRunLoop currentRunLoop] runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:1]] ;
 
             }
-            if (launchHS && ![[NSWorkspace sharedWorkspace] launchAppWithBundleIdentifier:(__bridge NSString *)hammerspoonBundle options:NSWorkspaceLaunchWithoutActivation additionalEventParamDescriptor:nil launchIdentifier:NULL]) exit(EX_UNAVAILABLE) ;
-
-            NSUInteger count = 0 ;
-            BOOL       notReady = YES ;
-            while (notReady && count < 10) {
-                CFMessagePortRef test = CFMessagePortCreateRemote(NULL, (__bridge CFStringRef)portName) ;
-                if (test) {
-                    notReady = NO ;
-                    CFRelease(test) ;
-                }
-                sleep(1) ;
-                count++ ;
+            if (launchHS) {
+                NSWorkspace *workspace = NSWorkspace.sharedWorkspace;
+                NSURL *url = [workspace URLForApplicationWithBundleIdentifier:(__bridge NSString *)hammerspoonBundle];
+                if (!url) exit(EX_UNAVAILABLE);
+                NSWorkspaceOpenConfiguration *config = [NSWorkspaceOpenConfiguration configuration];
+                config.activates = NO;
+                [workspace openApplicationAtURL:url configuration:config completionHandler:^(NSRunningApplication *app, NSError *error) {
+                    if (error || !app) exit(EX_UNAVAILABLE);
+                }];
             }
-            if (notReady) {
+
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:10];
+            CFMessagePortRef test = NULL;
+            while (deadline.timeIntervalSinceNow > 0) {
+                test = CFMessagePortCreateRemote(NULL, (__bridge CFStringRef)portName);
+                if (test) break;
+                [NSRunLoop.currentRunLoop runUntilDate:[NSDate dateWithTimeIntervalSinceNow:0.2]];
+            }
+            if (test) {
+                CFRelease(test);
+            } else {
                 fprintf(stderr, "error: can't access Hammerspoon message port %s; is it running with the ipc module loaded?\n", portName.UTF8String) ;
                 exit(EX_UNAVAILABLE) ;
             }
@@ -612,9 +652,10 @@ int main()
 
         core.arguments   = args ;
 
-        [core start] ;
-
-        while (core.exitCode == EX_TEMPFAIL) ;
+        dispatch_semaphore_t ready = core.ready;
+        if (!ready) return EX_OSERR;
+        [core start];
+        dispatch_semaphore_wait(ready, DISPATCH_TIME_FOREVER);
 
         if (core.exitCode == EX_OK && !core.localPort)
             fprintf(stderr, "%s-- Legacy mode enabled --%s\n", core.colorBanner.UTF8String, core.colorReset.UTF8String) ;
@@ -630,14 +671,8 @@ int main()
         }
 
         if (core.exitCode == EX_OK && readStdIn) {
-            NSMutableData *command = [[NSMutableData alloc] init] ;
-            char buffer[BUFSIZ] ;
-            size_t readLength ;
-            while((readLength = fread(buffer, 1, BUFSIZ, stdin)) > 0) {
-                [command appendBytes:buffer length:readLength] ;
-            }
-
-            if (ferror(stdin)) {
+            NSMutableData *command = readCommand(stdin);
+            if (!command) {
                 perror("error reading from stdin:") ;
                 core.exitCode = EX_NOINPUT ;
             } else {
@@ -651,28 +686,18 @@ int main()
         if (core.exitCode == EX_OK && readFile) {
             FILE *fp = fopen(fileName.UTF8String, "r") ;
             if (fp) {
-                NSMutableData *file = [[NSMutableData alloc] init] ;
-                char buffer[BUFSIZ] ;
-                size_t readLength ;
-                while((readLength = fread(buffer, 1, BUFSIZ, fp)) > 0) {
-                    [file appendBytes:buffer length:readLength] ;
-                }
-
-                if (ferror(fp)) {
+                NSMutableData *file = readCommand(fp);
+                if (!file) {
                     perror("error reading from file:") ;
                     core.exitCode = EX_NOINPUT ;
                 } else {
-                    char shebang[2] ;
-                    [file getBytes:&shebang length:2] ;
-                    if (shebang[0] == '#' && shebang[1] == '!') {
-                        NSUInteger position = 1 ;
-                        while ((position < file.length) && (shebang[0] != '\n') && (shebang[0] != '\r')) {
+                    const unsigned char *bytes = file.bytes ;
+                    if (file.length >= 2 && bytes[0] == '#' && bytes[1] == '!') {
+                        NSUInteger position = 2 ;
+                        while (position < file.length && bytes[position] != '\n' && bytes[position] != '\r') {
                             position++ ;
-                            [file getBytes:&shebang range:NSMakeRange(position, 1)] ;
                         }
-                        if (position < file.length) {
-                            file = [[file subdataWithRange:NSMakeRange(position, file.length - position)] mutableCopy] ;
-                        } // else give up and let it cause an error
+                        [file replaceBytesInRange:NSMakeRange(0, position) withBytes:NULL length:0] ;
                     }
                     BOOL status = [core executeCommand:file] ;
                     if (!status) {
@@ -691,18 +716,21 @@ int main()
             core.autoReconnect = YES ;
 
 
-            CFNumberRef CFsaveHistory = CFPreferencesCopyAppValue(CFSTR("ipc.cli.saveHistory"), hammerspoonBundle) ;
-            BOOL saveHistory = CFsaveHistory ? [(__bridge_transfer NSNumber *)CFsaveHistory boolValue] : NO ;
-
-            CFNumberRef CFhistoryLimit = CFPreferencesCopyAppValue(CFSTR("ipc.cli.historyLimit"), hammerspoonBundle) ;
-            int  historyLimit = CFhistoryLimit ? [(__bridge_transfer NSNumber *)CFhistoryLimit intValue] : 1000 ;
-
-            CFStringRef CFhsDir   = CFPreferencesCopyAppValue(CFSTR("MJConfigFile"), hammerspoonBundle) ;
-            NSString    *confFile = CFhsDir ? (__bridge_transfer NSString *)CFhsDir : @"~/.les/init.lua" ;
-            confFile = [[confFile substringToIndex:(confFile.length - 8)] stringByAppendingFormat:@".cli.history"] ;
-            confFile = confFile.stringByExpandingTildeInPath ;
-
-            if (saveHistory) read_history(confFile.UTF8String) ;
+            id enabled = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("ipc.cli.saveHistory"), hammerspoonBundle));
+            id config = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("MJConfigFile"), hammerspoonBundle));
+            id limit = CFBridgingRelease(CFPreferencesCopyAppValue(CFSTR("ipc.cli.historyLimit"), hammerspoonBundle));
+            NSString *confFile = historyFile(enabled, config);
+            int historyLimit = [limit isKindOfClass:NSNumber.class] && [limit longLongValue] >= 0 &&
+                [limit longLongValue] <= INT_MAX ? [limit intValue] : 1000;
+            BOOL saveHistory = confFile && historyAccessible(confFile);
+            if ([enabled isKindOfClass:NSNumber.class] && [enabled boolValue] && !saveHistory) {
+                fprintf(stderr, "History disabled: check the configuration path and history file.\n");
+            }
+            if (saveHistory && access(confFile.fileSystemRepresentation, F_OK) == 0 &&
+                read_history(confFile.fileSystemRepresentation) != 0) {
+                fprintf(stderr, "Cannot load command history; the file will not be replaced.\n");
+                saveHistory = NO;
+            }
 
             printf("%sHammerspoon interactive prompt.%s\n", core.colorBanner.UTF8String, core.colorReset.UTF8String) ;
 
@@ -725,8 +753,10 @@ int main()
                 if (input) free(input) ;
             }
 
-            if (saveHistory) write_history(confFile.UTF8String) ;
-            if (saveHistory) history_truncate_file (confFile.UTF8String, historyLimit) ;
+            if (saveHistory && (!historyAccessible(confFile) || write_history(confFile.fileSystemRepresentation) != 0 ||
+                history_truncate_file(confFile.fileSystemRepresentation, historyLimit) != 0)) {
+                fprintf(stderr, "Could not save or limit command history. Check permissions and available space.\n");
+            }
 
         }
 

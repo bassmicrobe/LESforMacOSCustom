@@ -6,16 +6,25 @@
 --  Distributed under the MIT software license, see the accompanying
 --  file COPYING.txt or visit https://opensource.org/license/mit/
 
+local writeAtomic = require("util.atomicfile")
+
 -- Converts a file to a newline-separated index table
 function fileToTable(filePath, retTable)
   local fileHdl = io.open(filePath, "r")
   if not fileHdl then
     return false
   end
-  for _line in fileHdl:lines() do
-    table.insert(retTable, _line)
+  local lines = {}
+  local read = pcall(function()
+    for line in fileHdl:lines() do lines[#lines + 1] = line end
+  end)
+  local closed = fileHdl:close()
+  if not read or not closed then
+    print("fileToTable(): failed to read or close input file")
+    return false
   end
-  return fileHdl:close() ~= false
+  table.move(lines, 1, #lines, #retTable + 1, retTable)
+  return true
 end
 
 -- Converts an index table into a newline-seperated file.
@@ -28,55 +37,21 @@ end
 ---@param retTable table
 ---@return boolean ok
 function tableToFile(filePath, retTable)
-  local tmpPath = filePath .. ".tmp"
-  local fileHdl = io.open(tmpPath, "w")
-  if not fileHdl then
-    print("tableToFile(): failed to open for write: " .. tostring(tmpPath))
-    return false
+  local function secure(path)
+    if type(SetSecureFileMode) == "function" then return SetSecureFileMode(path) end
+    return os.execute("/bin/chmod 600 " .. strQuote(path)) == true
   end
-  local maxIdx = 0
-  for k in pairs(retTable) do
-    if type(k) == "number" and k > maxIdx then
-      maxIdx = k
+  return writeAtomic(filePath, function(file)
+    local maxIdx = 0
+    for k in pairs(retTable) do
+      if type(k) == "number" and k > maxIdx then maxIdx = k end
     end
-  end
-  for idx = 1, maxIdx do
-    local val = retTable[idx]
-    if val ~= nil then
-      fileHdl:write(val, "\n")
+    for idx = 1, maxIdx do
+      local value = retTable[idx]
+      if value ~= nil and not file:write(value, "\n") then return false end
     end
-  end
-  fileHdl:flush()
-  local ok = fileHdl:close()
-  if ok == false then
-    os.remove(tmpPath)
-    print("tableToFile(): failed to close temp file: " .. tostring(tmpPath))
-    return false
-  end
-  -- Close the transient-mode window: os.rename replaces the destination inode
-  -- with the temp file's (default umask) mode, which would drop an already
-  -- secured settings.ini from 600 back to e.g. 644 until secureSettingsFiles()
-  -- runs. If the destination already exists, copy its octal mode onto the temp
-  -- file FIRST so the secured mode survives the atomic replace. Both paths are
-  -- POSIX single-quoted (injection-safe) via strQuote. When the destination is
-  -- absent we skip this — the caller (secureSettingsFiles) sets the mode.
-  if ioIsFilePresent(filePath) and type(strQuote) == "function" then
-    local statHdl = io.popen("stat -f '%Lp' " .. strQuote(filePath) .. " 2>/dev/null")
-    if statHdl then
-      local mode = (statHdl:read("*l") or ""):match("^(%d+)$")
-      statHdl:close()
-      if mode then
-        os.execute("chmod " .. mode .. " " .. strQuote(tmpPath))
-      end
-    end
-  end
-  local renamed, renameErr = os.rename(tmpPath, filePath)
-  if not renamed then
-    os.remove(tmpPath)
-    print("tableToFile(): failed to rename temp over destination: " .. tostring(renameErr))
-    return false
-  end
-  return true
+    return true
+  end, _ENV, secure)
 end
 
 -- Checks if a file is present

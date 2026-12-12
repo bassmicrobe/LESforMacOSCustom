@@ -2,7 +2,8 @@
 ---
 --- Provides Hammerspoon with the ability to create both local and remote message ports for inter-process communication.
 ---
---- The most common use of this module is to provide support for the command line tool `hs` which can be added to your terminal shell environment with [hs.ipc.cliInstall](#cliInstall).  The command line tool will not work unless the `hs.ipc` module is loaded first, so it is recommended that you add `require("hs.ipc")` to your Hammerspoon `init.lua` file (usually located at ~/.hammerspoon/init.lua) so that it is always available when Hammerspoon is running.
+--- The optional `hs` tool requires explicit LESAllowIPC consent before loading `hs.ipc`.
+--- Use only for trusted local automation; the default handler executes Lua with the app’s privileges.
 ---
 --- This module is based heavily on code from Mjolnir by [Steven Degutis](https://github.com/sdegutis/).
 
@@ -156,7 +157,7 @@ end
 ---  * the current, possibly changed, value
 ---
 --- Notes:
----  * If this is enabled, your history is saved in `hs.configDir .. ".cli.history"`, which is usually "~/.hammerspoon/.cli.history".
+---  * History is stored alongside your configuration file, usually in `~/.les/.cli.history`.
 ---  * If you have multiple invocations of the command line tool running at the same time, only the history of the last one cleanly exited is saved; this is a limitation of the readline wrapper Apple has provided for libedit and at present no workaround is known.
 ---
 ---  * Changes made with this function are saved with `hs.settings` with the label "ipc.cli.saveHistory" and will persist through a reload or restart of Hammerspoon.
@@ -179,7 +180,7 @@ end
 ---  * the current, possibly changed, value
 ---
 --- Notes:
----  * When [hs.ipc.cliSaveHistory](#cliSaveHistory) is enabled, your history is saved in `hs.configDir .. ".cli.history"`, which is usually "~/.hammerspoon/.cli.history".
+---  * If enabled, history is stored alongside the configuration file, usually in `~/.les/.cli.history`.
 ---  * If you have multiple invocations of the command line tool running at the same time, only the history of the last one cleanly exited is saved; this is a limitation of the readline wrapper Apple has provided for libedit and at present no workaround is known.
 ---
 ---  * Changes made with this function are saved with `hs.settings` with the label "ipc.cli.historyLimit" and will persist through a reload or restart of Hammerspoon.
@@ -191,78 +192,58 @@ module.cliSaveHistorySize = function(...)
     return settings.get("ipc.cli.historyLimit") or 1000
 end
 
---- hs.ipc.cliStatus([path][,silent]) -> bool
+local fs = require("hs.fs")
+
+local function cliFiles(prefix)
+    local path = prefix == nil and "/usr/local" or prefix
+    if type(path) ~= "string" or path == "" or path:find("%z") then return nil end
+    if path:sub(1, 1) == "~" then
+        path = fs.pathToAbsolute(path)
+        if not path then return nil end
+    end
+    return {
+        {path = path .. "/bin/hs", source = hs.processInfo.frameworksPath .. "/hs/hs"},
+        {path = path .. "/share/man/man1/hs.1", source = hs.processInfo.resourcePath .. "/man/hs.man"},
+    }
+end
+
+local function linkState(item)
+    local mode = fs.symlinkAttributes(item.path, "mode")
+    if not mode then return "absent" end
+    if mode ~= "link" then return "conflict" end
+    local actual, expected = fs.attributes(item.path), fs.attributes(item.source)
+    if actual and expected and expected.mode == "file" and actual.dev == expected.dev and actual.ino == expected.ino then
+        return "ours"
+    end
+    return "conflict"
+end
+
+local function cliFailure(silent, message, result)
+    if not silent then print("cli: " .. message) end
+    return result
+end
+
+local function removeLink(item)
+    return linkState(item) == "ours" and os.remove(item.path)
+end
+
+--- hs.ipc.cliStatus([path][,silent]) -> boolean or "broken"
 --- Function
---- Gets the status of the `hs` command line tool
+--- Checks both the command line tool and manual page.
 ---
 --- Parameters:
----  * path - An optional string containing a path to look for the `hs` tool. Defaults to `/usr/local`
----  * silent - An optional boolean indicating whether or not to print errors to the Hammerspoon Console
+---  * path - Optional installation prefix. Defaults to `/usr/local`.
+---  * silent - Suppress diagnostics. Defaults to false.
 ---
 --- Returns:
----  * A boolean, true if the `hs` command line tool is correctly installed, otherwise false
-module.cliStatus = function(p, s)
-    local path = p or "/usr/local"
-    local mod_path = hs.processInfo["frameworksPath"]
-    local resource_path = hs.processInfo["resourcePath"]
-    local frameworks_path = hs.processInfo["frameworksPath"]
-
-    local silent = s or false
-
-    local bin_file = os.execute("[ -f \""..path.."/bin/hs\" ]")
-    local man_file = os.execute("[ -f \""..path.."/share/man/man1/hs.1\" ]")
-    local bin_link = os.execute("[ -L \""..path.."/bin/hs\" ]")
-    local man_link = os.execute("[ -L \""..path.."/share/man/man1/hs.1\" ]")
-    local bin_ours = os.execute("[ \""..path.."/bin/hs\" -ef \""..frameworks_path.."/hs/hs\" ]")
-    local man_ours = os.execute("[ \""..path.."/share/man/man1/hs.1\" -ef \""..resource_path.."/man/hs.man\" ]")
-
-    local result = bin_file and man_file and bin_link and man_link and bin_ours and man_ours or false
-    local broken = false
-
-    if not bin_ours and bin_file then
-        if not silent then
-            print([[cli installation problem: 'hs' is not ours.]])
-        end
-        broken = true
-    end
-    if not man_ours and man_file then
-        if not silent then
-            print([[cli installation problem: 'hs.1' is not ours.]])
-        end
-        broken = true
-    end
-    if bin_file and not bin_link then
-        if not silent then
-            print([[cli installation problem: 'hs' is an independent file won't be updated when Hammerspoon is.]])
-        end
-        broken = true
-    end
-    if not bin_file and bin_link then
-        if not silent then
-            print([[cli installation problem: 'hs' is a dangling link.]])
-        end
-        broken = true
-    end
-    if man_file and not man_link then
-        if not silent then
-            print([[cli installation problem: man page for 'hs.1' is an independent file and won't be updated when Hammerspoon is.]])
-        end
-        broken = true
-    end
-    if not man_file and man_link then
-        if not silent then
-            print([[cli installation problem: man page for 'hs.1' is a dangling link.]])
-        end
-        broken = true
-    end
-    if ((bin_file and bin_link) and not (man_file and man_link)) or ((man_file and man_link) and not (bin_file and bin_link)) then
-        if not silent then
-            print([[cli installation problem: incomplete installation of 'hs' and 'hs.1'.]])
-        end
-        broken = true
-    end
-
-    return broken and "broken" or result
+---  * true for two links to this app, false if both are absent, or "broken" for other combinations.
+module.cliStatus = function(p, silent)
+    local files = cliFiles(p)
+    if not files then return cliFailure(silent, "Invalid installation prefix.", "broken") end
+    local bin, man = linkState(files[1]), linkState(files[2])
+    if bin == "ours" and man == "ours" then return true end
+    if bin == "absent" and man == "absent" then return false end
+    return cliFailure(silent, "Check bin/hs and share/man/man1/hs.1 for missing or unrelated links.", "broken")
 end
 
 --- hs.ipc.cliInstall([path][,silent]) -> bool
@@ -277,18 +258,21 @@ end
 ---  * A boolean, true if the tool was successfully installed, otherwise false
 ---
 --- Notes:
----  * If this function fails, it is likely that you have some old/broken symlinks. You can use `hs.ipc.cliUninstall()` to forcibly tidy them up
+---  * Existing files, partial installations, and links to other applications are not overwritten. Inspect them before retrying.
 ---  * You may need to pre-create `/usr/local/bin` and `/usr/local/share/man/man1` in a terminal using sudo, and adjust permissions so your login user can write to them
-module.cliInstall = function(p, s)
-    local path = p or "/usr/local"
-    local silent = s or false
-    if module.cliStatus(path, true) == false then
-        local mod_path = hs.processInfo["frameworksPath"]
-        local resource_path = hs.processInfo["resourcePath"]
-        os.execute("ln -s \""..mod_path.."/hs/hs\" \""..path.."/bin/\"")
-        os.execute("ln -s \""..resource_path.."/man/hs.man\" \""..path.."/share/man/man1/hs.1\"")
+module.cliInstall = function(p, silent)
+    local status = module.cliStatus(p, silent)
+    if status ~= false then return status == true end
+    local files = cliFiles(p)
+    for i, item in ipairs(files) do
+        if fs.attributes(item.source, "mode") ~= "file" or not fs.link(item.source, item.path, true) then
+            if i == 2 and not removeLink(files[1]) then
+                return cliFailure(silent, "Installation incomplete. Check bin/hs before retrying.", false)
+            end
+            return cliFailure(silent, "Cannot install links. Check directories and permissions.", false)
+        end
     end
-    return module.cliStatus(path, silent)
+    return module.cliStatus(p, silent) == true
 end
 
 --- hs.ipc.cliUninstall([path][,silent]) -> bool
@@ -303,13 +287,18 @@ end
 ---  * A boolean, true if the tool was successfully removed, otherwise false
 ---
 --- Notes:
----  * This function used to be very conservative and refuse to remove symlinks it wasn't sure about, but now it will unconditionally remove whatever it finds at `path/bin/hs` and `path/share/man/man1/hs.1`. This is more likely to be useful in situations where this command is actually needed (please open an Issue on GitHub if you disagree!)
-module.cliUninstall = function(p, s)
-    local path = p or "/usr/local"
-    local silent = s or false
-    os.execute("rm \""..path.."/bin/hs\"")
-    os.execute("rm \""..path.."/share/man/man1/hs.1\"")
-    return not module.cliStatus(path, silent)
+---  * Only links to this app are removed. Review independent files and broken links manually.
+module.cliUninstall = function(p, silent)
+    local files = cliFiles(p)
+    if not files then return cliFailure(silent, "Invalid installation prefix.", false) end
+    local bin, man = linkState(files[1]), linkState(files[2])
+    if bin == "conflict" or man == "conflict" then
+        return cliFailure(silent, "Refusing to remove unrelated files or unresolved links.", false)
+    end
+    if (bin == "ours" and not removeLink(files[1])) or (man == "ours" and not removeLink(files[2])) then
+        return cliFailure(silent, "Cannot remove link. Check installation and permissions.", false)
+    end
+    return module.cliStatus(p, silent) == false
 end
 
 module.__registeredCLIInstances = {}
@@ -327,6 +316,7 @@ module.__registeredInstanceCleanup = timer.doEvery(60, function()
 end)
 
 module.__defaultHandler = function(_, msgID, msg)
+    if settings.get("LESAllowIPC") ~= true then return "LES IPC disabled" end
     if msgID == MSG_ID.LEGACYCHK then
         -- the message sent will be a mathematical equation; the original ipc will evaluate it because it ignored
         -- the msgid.  We send back a version string instead
@@ -477,7 +467,10 @@ module.__defaultHandler = function(_, msgID, msg)
     end
 end
 
-module.__default = module.localPort("Hammerspoon", module.__defaultHandler)
+-- Keep the fork's default endpoint separate from upstream Hammerspoon.
+if settings.get("LESAllowIPC") == true then
+    module.__default = module.localPort(hs.processInfo.bundleID, module.__defaultHandler)
+end
 
 -- Return Module Object --------------------------------------------------
 

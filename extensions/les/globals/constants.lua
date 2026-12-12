@@ -13,12 +13,12 @@
 programName = "Live Enhancement Suite Custom"
 programBundle = "org.les.Live-Enhancement-Suite-Custom"
 programVersion = "dill"
-programBugTracker = "https://github.com/LiveEnhancementSuite/LESforMacOS/issues"
+programBugTracker = "https://github.com/bassmicrobe/LESforMacOSCustom/issues"
 
 -- macOS Monterey
 programMinTarget = 12
 
--- macOS 27 (startup verified on 27.2)
+-- Compatibility check bounds from LES Custom v1.0.2.
 programMaxTarget = 27
 
 -- Platform specific constants
