@@ -17,15 +17,17 @@ LESforMacOS Custom は Live Enhancement Suite Custom の macOS 版です。[Hamm
 ## クイックスタート
 
 1. [最新リリース](https://github.com/bassmicrobe/LESforMacOSCustom/releases/latest)をダウンロード
-2. `LiveEnhancementSuiteCustom.dmg` を開き、指示に従ってインストール
+2. バージョン番号を確認して `.dmg` を開き、アプリを「アプリケーション」にコピー
 3. [ユーザマニュアル](docs/USER_MANUAL.md)で使い方を確認
 
 ### 動作要件
 
-| 項目 | 最低要件 |
+| 項目 | 起動時の互換性チェック範囲 |
 |------|---------|
-| macOS | 12 (Monterey) 以上 |
-| Ableton Live | 10 〜 12 |
+| macOS | 12 (Monterey) 〜 27 |
+| Ableton Live | 9 〜 12 |
+
+[v1.0.2 の対応範囲](https://github.com/bassmicrobe/LESforMacOSCustom/blob/v1.0.2/CHANGELOG.md) に基づく判定です。すべての OS・Live の組み合わせでの動作確認を意味しません。
 
 ## 主な機能
 
@@ -59,9 +61,9 @@ LESforMacOS Custom は Live Enhancement Suite Custom の macOS 版です。[Hamm
 - `texticon` — メニューバーにテキスト "LES" を表示
 - `loadspeed` — プラグイン挿入時の待機速度
 - `language` — UI 言語（`ja` / `en`）
-- `openaikey` / `openaimodel` — AI 機能で使う OpenAI API キー / モデル（設定 → AI 設定 で入力）
+- `openaimodel` — AI モデル。API キーは「設定 → AI 設定」で入力し、macOS のキーチェーンで管理します。
 
-> API キーを含む設定ファイルはパーミッション `600`（所有者のみ読み書き可）で保存されます。
+> 旧版の平文キーは設定画面で移行を選択してください。保存・読み戻し確認後に設定ファイルから除去します。旧バックアップは削除せず、旧版に戻す場合はキーの再入力が必要です。AI は任意で、送信のたびに対象データと費用の注意を確認できます。詳しくは[移行と送信の手順](docs/USER_MANUAL.md#ai-機能)を参照してください。
 
 ## プロジェクト構成
 

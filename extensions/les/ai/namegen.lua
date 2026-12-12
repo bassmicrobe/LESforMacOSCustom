@@ -23,7 +23,7 @@ local function gatherContext()
     -- Project notes (last 5)
     local ok, pn = pcall(require, "tracking.projectnotes")
     if ok and pn and _G.trackname then
-        local notes = pn.load(_G.trackname)
+        local notes = pn.load(pn.currentProject and pn.currentProject() or _G.trackname)
         if #notes > 0 then
             local recent = {}
             local start = math.max(1, #notes - 4)
@@ -83,21 +83,20 @@ function namegen.open(userHint)
     local requestGeneration = _requestGeneration
     if previousChooser then previousChooser:delete() end
 
-    local requestChooser
-    requestChooser = hs.chooser.new(function(choice)
-        if _chooser ~= requestChooser then return end
-        if not choice then
-            _chooser = nil
-            _requestPending = false
-            _requestGeneration = _requestGeneration + 1
-            return
-        end
-        if choice.state == true then return end
+    local requestChooser = hs.chooser.new(function(choice)
+        if _requestGeneration ~= requestGeneration or not _chooser then return end
+        if choice and choice.state == true and _requestPending then return end
+        local finished = _chooser
         _chooser = nil
         _requestPending = false
         _requestGeneration = _requestGeneration + 1
-        -- Copy selected name to clipboard
-        hs.pasteboard.setContents(choice.text)
+        finished:delete()
+        if not choice or choice.state == true or type(choice.text) ~= "string" or choice.text == "" then return end
+        local ok, copied = pcall(hs.pasteboard.setContents, choice.text)
+        if not ok or not copied then
+            HSMakeAlert(programName, L("namegen_copy_failed"), true, "warning")
+            return
+        end
         HSMakeAlert(programName,
             string.format(L("namegen_copied"), choice.text),
             false, "informational")
@@ -105,8 +104,9 @@ function namegen.open(userHint)
     _chooser = requestChooser
     _requestPending = true
     requestChooser:placeholderText(L("namegen_loading_placeholder"))
-    requestChooser:choices({{ text = L("namegen_loading"), subText = L("namegen_wait"), state = true }})
-    requestChooser:show()
+    -- hs.chooser only keeps an invalid row open if an invalid callback is set.
+    requestChooser:invalidCallback(function() end)
+    requestChooser:choices({{ text = L("namegen_loading"), subText = L("namegen_wait"), state = true, valid = false }})
 
     local ctx = gatherContext()
     local prompt = ctx .. "\n\n" .. L("namegen_user_prompt")
@@ -126,11 +126,17 @@ function namegen.open(userHint)
             return
         end
         _requestPending = false
+        if err == "consent_cancelled" then
+            _chooser = nil
+            requestChooser:delete()
+            return
+        end
         -- Always replace the loading row so a nil/empty reply can never
         -- strand the chooser on the loading state.
         if err or type(reply) ~= "string" or reply == "" then
             local errMsg = err and L("ai_request_failed") or L("ai_empty_response")
-            print("[LES][ai.namegen] reply error: " .. tostring(err or "empty response"))
+            if err == "credential_failed" then errMsg = L("ai_credential_failed") end
+            print("[LES][ai.namegen] reply failed or empty")
             requestChooser:choices({{ text = L("namegen_error"), subText = errMsg, state = true }})
             requestChooser:refreshChoicesCallback()
             return
@@ -157,7 +163,11 @@ function namegen.open(userHint)
         requestChooser:placeholderText(L("namegen_choose"))
         requestChooser:choices(choices)
         requestChooser:refreshChoicesCallback()
+    end, "namegen", function()
+        return _chooser == requestChooser and _requestGeneration == requestGeneration
     end)
+    -- A chooser cancels on focus loss. Present it only after the consent dialog.
+    if _chooser == requestChooser then requestChooser:show() end
 end
 
 return namegen

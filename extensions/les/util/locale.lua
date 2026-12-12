@@ -282,6 +282,8 @@ Write one suggestion per line without numbering.]],
     settings_ai_model_placeholder           = "gpt-4o-mini",
     settings_save_success                   = "Saved.",
     settings_save_failed                    = "Save failed.",
+    settings_read_failed                    = "Cannot read settings.ini. Check the file and permissions, then reopen Settings.",
+    settings_conflict                       = "Settings changed elsewhere. Copy your edits, then reopen Settings.",
     settings_validation_failed              = "Check the range or format of the input value.",
     settings_saving                         = "Saving...",
     settings_no_response                    = "Save failed (no response).",
@@ -304,38 +306,6 @@ Write one suggestion per line without numbering.]],
     settings_no_valid_keys                  = "Could not save (there are no valid setting keys).",
     settings_no_valid_keys_alert            = "Could not save because there are no valid setting keys.\nUpdate to the latest build or edit ~/.les/settings.ini directly.",
     settings_open_failed                    = "Could not open Settings. Restart LES and try again.",
-
-    -- Plugin menu editor
-    menuconfig_title                        = "Plugin Menu Settings",
-    menuconfig_window_title                 = "Plugin Menu Settings — Live Enhancement Suite Custom",
-    menuconfig_add_category                 = "＋ Add Category",
-    menuconfig_add_plugin                   = "＋ Add Plugin",
-    menuconfig_cancel                       = "Cancel",
-    menuconfig_save                         = "Save",
-    menuconfig_picker_title                 = "Add Plugin",
-    menuconfig_close_label                  = "Close",
-    menuconfig_search_label                 = "Search plugins",
-    menuconfig_search_placeholder           = "Search by plugin name...",
-    menuconfig_uncategorized                = "Uncategorized",
-    menuconfig_move_placeholder             = "Move...",
-    menuconfig_no_plugins                   = "No plugins",
-    menuconfig_move_up_label                = "Move %s up",
-    menuconfig_move_down_label              = "Move %s down",
-    menuconfig_rename_label                 = "Rename %s",
-    menuconfig_move_destination_label       = "Move %s to another category",
-    menuconfig_move_uncategorized_label     = "Move %s to Uncategorized",
-    menuconfig_rename_category_prompt       = "Rename category:",
-    menuconfig_new_category_prompt          = "New category name:",
-    menuconfig_saving                       = "Saving...",
-    menuconfig_no_response                  = "No response. Try again.",
-    menuconfig_unsaved_confirm              = "Discard unsaved changes and close?",
-    menuconfig_newer_edits_suffix           = " (later changes are not saved)",
-    menuconfig_picker_empty                 = "No matching plugins",
-    menuconfig_save_success                 = "Saved.",
-    menuconfig_partial_success              = "File saved, but applying it to the live menu failed. Reload LES.",
-    menuconfig_save_failed                  = "Save failed.",
-    menuconfig_unsupported_warning          = "This menu configuration contains subcategories (//) or separators.\nThis editor supports only a flat structure; saving will remove nesting and separators.\n(The original file is backed up automatically before saving.)",
-    menuconfig_open_failed                  = "Could not open Plugin Menu Settings. Restart LES and try again.",
 
     -- Plugin chooser
     chooser_not_loaded   = "Plugin menu is not loaded yet",
@@ -363,13 +333,14 @@ Happy producing.]],
     accessibility_alert = "Please grant accessibility permissions for \"%s\" by navigating to %s and enabling it.\n\nIf it isn't already present, please drag and drop the application to the allowlist.",
 
     -- Version check
-    -- %1=programName, %2=minVer, %3=maxVer, %4=curVer, %5=progName, %6=programBugTracker
-    version_fail = "%s is only validated to run between %s and %s and is currently being run on %s.\n\nThe program may behave in an undefined manner and may cause disruption but will continue running until prompted to exit.\n\nIf you believe this is in error or that the program must be updated to support a newer release of %s, please file an issue at %s.",
+    version_unknown = "unknown",
+    version_fail = "%s: expected %s through %s. Detected: %s.\n\nLES will continue running, but some features may not work. If this looks incorrect, report it at %s.",
     version_disable_query = "Would you like to disable startup version verification on future launches?\n\nYou can choose to configure this in the future by editing settings.ini and changing the value of \"checksanity\"",
 
     -- Settings
     settings_startup_query  = "You're all set! Would you like to set LES to launch on login? (this can be changed later)",
-    settings_pianoroll_error = "Hey! The settings entry for \"pianorollmacro\" is not a character corresponding to a key on your keyboard.\n\nClosing this dialog box will open the settings file for you; please change the character under \"pianorollmacro\" to a key that exists on your keyboard and then restart the program.\n\nYou won't be able to properly use many features without it.\n\nLES will continue to run without a proper pianoroll macro mapped.",
+    settings_macro_invalid = "Enter a trigger key available on your keyboard.",
+    settings_pianoroll_error = "The Piano Roll trigger is not available on this keyboard. Choose another key in LES Settings. Other features will remain available.",
 
     -- VST scaling
     macros_scaling_error = "If you're seeing this, it means that Midas didn't properly think about the way VST plugins deal with scaling at your current display resolution.\n\nPerhaps you have the plugin (or your OS) set to a custom scaling amount?\n\nIt is recommended to disable the VST specific shortcuts in the settings.ini if you want to continue to use custom scaling.\n\nThese shortcuts will be disabled until LES is reloaded.",
@@ -378,6 +349,8 @@ Happy producing.]],
     timer_no_project_title  = "There was no open project detected.",
     timer_no_project_detail = "Please open or focus Live for a second and try again.",
     timer_zero              = "0 hours, 0 minutes, and 0 seconds",
+    timer_read_failed       = "Could not read the project time. Tracking is paused for this project. Check the file in ~/.les/resources/time and reopen the project.",
+    timer_write_failed      = "Could not save the timer change. Check permissions and free space before quitting LES.",
     timer_format            = "%d hours, %d minutes, and %02d seconds",
     timer_unsaved_project   = "Time spent in unsaved projects:",
     timer_project           = "Time spent inside the [%s] project:",
@@ -388,11 +361,15 @@ Happy producing.]],
     insertwhere_query = "InsertWhere is a Max For Live companion device developed by Mat Zo.\n\nInsertWhere allows you to change the position where plugins are autoinserted after using the LES plugin menu.\n\nOnce loaded, it will allow you to switch between these settings:\n\n- Autoadd plugins before the one you have selected\n- Autoadd plugins after the the one you have selected\n- Always autoadd plugins at the end of the chain like normal\n\nTo activate InsertWhere, place a single instance of the device on the master channel in your project and choose your desired setting.\n\nDo you want to install the InsertWhere M4L plugin?",
     insertwhere_location_alert  = "Please select the location where you want LES to extract the InsertWhere companion plugin.\n\nRecommended: Ableton User Library",
     insertwhere_folder_dialog   = "Please select the location to extract InsertWhere:",
+    insertwhere_replace         = "Replace the existing InsertWhere.amxd in this folder?",
+    insertwhere_failed          = "InsertWhere.amxd could not be saved. Check the folder permissions and available space.",
     insertwhere_success = "Success!!\n\nFor extra ease of use, include InsertWhere in your default template.\n\nFor more information on InsertWhere, visit the documentation website linked under the \"Manual 📖\" button in the tray.\n\nThank you Mat Zo for making this amazing device!",
 
     -- Cheat menu
     cheat_title  = "A mysterious aura surrounds you...",
     cheat_prompt = "Enter cheat",
+    sample_open_query = "Open the sample project? Save changes to your current project first.",
+    sample_open_failed = "Could not prepare or open the sample project. Check Live, permissions and available space.",
 
     -- AppleScript
     rightclick_sleep_error = "applescript sleep failed to execute properly",
@@ -400,7 +377,7 @@ Happy producing.]],
     -- Jumpstart (LESmain)
     jumpstart_mismatch          = "LES has detected a mismatched jumpstart script.\n\nThis may be because you're upgrading from an older version of LES, if so, this is normal. Would you like to repair your jumpstart script?",
     jumpstart_success           = "LES has successfully repaired the jumpstart script. Please restart LES for these changes to apply.",
-    jumpstart_failure           = "LES was unable to repair the jumpstart script. Please check permissions for ~/.les or clear the directory and try again.",
+    jumpstart_failure           = "Startup repair failed. Keep your ~/.les folder. Back it up, check its permissions and available disk space, then retry.",
     jumpstart_continue_warning  = "LES cannot guarantee that it will behave as tested. Would you like to exit LES?",
   },
 
@@ -682,6 +659,8 @@ Happy producing.]],
     settings_ai_model_placeholder           = "gpt-4o-mini",
     settings_save_success                   = "保存しました",
     settings_save_failed                    = "保存に失敗しました",
+    settings_read_failed                    = "settings.ini を読み込めません。ファイルと権限を確認してから設定を開き直してください。",
+    settings_conflict                       = "設定が外部で変更されました。編集内容を控えてから設定を開き直してください。",
     settings_validation_failed              = "入力値の範囲または形式を確認してください",
     settings_saving                         = "保存中...",
     settings_no_response                    = "保存に失敗しました（応答なし）",
@@ -704,38 +683,6 @@ Happy producing.]],
     settings_no_valid_keys                  = "保存できませんでした（有効な設定キーがありません）",
     settings_no_valid_keys_alert            = "設定を保存できませんでした（有効な設定キーがありません）。\nアプリを最新ビルドに更新するか、~/.les/settings.ini を直接編集してください。",
     settings_open_failed                    = "設定画面を開けませんでした。LES を再起動してもう一度お試しください。",
-
-    -- Plugin menu editor
-    menuconfig_title                        = "プラグインメニュー設定",
-    menuconfig_window_title                 = "プラグインメニュー設定 — Live Enhancement Suite Custom",
-    menuconfig_add_category                 = "＋ カテゴリ追加",
-    menuconfig_add_plugin                   = "＋ プラグインを追加",
-    menuconfig_cancel                       = "キャンセル",
-    menuconfig_save                         = "保存",
-    menuconfig_picker_title                 = "プラグインを追加",
-    menuconfig_close_label                  = "閉じる",
-    menuconfig_search_label                 = "プラグインを検索",
-    menuconfig_search_placeholder           = "プラグイン名で検索...",
-    menuconfig_uncategorized                = "未分類",
-    menuconfig_move_placeholder             = "移動...",
-    menuconfig_no_plugins                   = "プラグインがありません",
-    menuconfig_move_up_label                = "%sを上へ",
-    menuconfig_move_down_label              = "%sを下へ",
-    menuconfig_rename_label                 = "%sの名前を変更",
-    menuconfig_move_destination_label       = "%sの移動先",
-    menuconfig_move_uncategorized_label     = "%sを未分類へ移動",
-    menuconfig_rename_category_prompt       = "カテゴリ名を変更:",
-    menuconfig_new_category_prompt          = "新しいカテゴリ名:",
-    menuconfig_saving                       = "保存中...",
-    menuconfig_no_response                  = "応答がありませんでした。再度お試しください。",
-    menuconfig_unsaved_confirm              = "未保存の変更があります。破棄して閉じますか？",
-    menuconfig_newer_edits_suffix           = "（その後の変更は未保存です）",
-    menuconfig_picker_empty                 = "該当するプラグインがありません",
-    menuconfig_save_success                 = "保存しました",
-    menuconfig_partial_success              = "ファイルは保存しましたが、ライブメニューへの反映に失敗しました。LES を再読み込みしてください。",
-    menuconfig_save_failed                  = "保存に失敗しました",
-    menuconfig_unsupported_warning          = "このメニュー設定にはサブカテゴリ（//）や区切り線が含まれています。\nこのエディタはフラットな構造のみ編集でき、保存するとネストや区切りは失われます。\n（保存前に元のファイルは自動でバックアップされます）",
-    menuconfig_open_failed                  = "プラグインメニュー設定を開けませんでした。LES を再起動してもう一度お試しください。",
 
     -- Plugin chooser
     chooser_not_loaded   = "プラグインメニューがまだ読み込まれていません",
@@ -764,13 +711,14 @@ Ableton Live のウィンドウが前面のとき、ダブル右クリックで�
     accessibility_alert = "「%s」にアクセシビリティの権限を付与してください。%s に移動して有効にしてください。\n\nリストにない場合は、アプリをドラッグ＆ドロップで許可リストに追加してください。",
 
     -- Version check
-    -- %1=programName, %2=minVer, %3=maxVer, %4=curVer, %5=progName, %6=programBugTracker
-    version_fail = "%s は macOS %s から macOS %s の間でのみ動作が検証されていますが、現在 macOS %s で実行されています。\n\nこのプログラムは予期しない動作をしたり、問題を引き起こす可能性がありますが、終了を求められるまで動作を継続します。\n\nこれが誤りであると思われる場合、またはより新しい macOS バージョンへの対応が必要な場合は、%s の issue トラッカーに報告してください: %s",
+    version_unknown = "不明",
+    version_fail = "%s の対応範囲は %s から %s です。検出結果：%s。\n\nLES は起動を続けますが、一部の機能が動作しない可能性があります。判定に問題がある場合の報告先：%s",
     version_disable_query = "今後の起動時にバージョン確認を無効にしますか？\n\nこの設定は、settings.ini を編集して \"checksanity\" の値を変更することで、後から変更できます。",
 
     -- Settings
     settings_startup_query  = "設定が完了しました！ログイン時に LES を自動起動しますか？（後から変更できます）",
-    settings_pianoroll_error = "設定ファイルの \"pianorollmacro\" にキーボード上に存在しない文字が設定されています。\n\nこのダイアログを閉じると設定ファイルが開きます。\"pianorollmacro\" の値をキーボード上に存在するキーに変更して、プログラムを再起動してください。\n\nこの設定がないと多くの機能が正常に使用できません。\n\nLES はピアノロールマクロなしで動作を継続します。",
+    settings_macro_invalid = "このキーボードで使えるトリガーキーを指定してください。",
+    settings_pianoroll_error = "ピアノロールのトリガーキーがこのキーボードで使えません。LES の設定で別のキーを選んでください。他の機能は引き続き使用できます。",
 
     -- VST scaling
     macros_scaling_error = "現在のディスプレイ解像度では、VST プラグインのスケーリングが正しく認識できませんでした。\n\nプラグインまたは OS にカスタムスケーリングが設定されている可能性があります。\n\nカスタムスケーリングを使用し続ける場合は、settings.ini で VST 専用ショートカットを無効にすることをお勧めします。\n\nこれらのショートカットは LES を再読み込みするまで無効になります。",
@@ -779,6 +727,8 @@ Ableton Live のウィンドウが前面のとき、ダブル右クリックで�
     timer_no_project_title  = "開いているプロジェクトが見つかりませんでした。",
     timer_no_project_detail = "Live を開くか、フォーカスしてからもう一度試してください。",
     timer_zero              = "0時間 0分 0秒",
+    timer_read_failed       = "作業時間を読み込めないため、このプロジェクトの計測を停止しました。~/.les/resources/time 内のファイルを確認し、プロジェクトを開き直してください。",
+    timer_write_failed      = "時間計測の変更を保存できません。LESを終了する前にアクセス権と空き容量を確認してください。",
     timer_format            = "%d時間 %d分 %02d秒",
     timer_unsaved_project   = "未保存プロジェクトの作業時間:",
     timer_project           = "[%s] プロジェクトの作業時間:",
@@ -789,11 +739,15 @@ Ableton Live のウィンドウが前面のとき、ダブル右クリックで�
     insertwhere_query = "InsertWhere は Mat Zo が開発した Max For Live コンパニオンデバイスです。\n\nInsertWhere を使うと、LES プラグインメニューからプラグインを自動挿入する際の位置を変更できます。\n\nロード後、以下の設定を切り替えられます:\n\n- 選択中のプラグインの前に自動挿入\n- 選択中のプラグインの後に自動挿入\n- 通常通り常にチェーンの末尾に自動挿入\n\nInsertWhere を有効にするには、プロジェクトのマスターチャンネルにデバイスを1つ配置し、希望する設定を選んでください。\n\nInsertWhere M4L プラグインをインストールしますか？",
     insertwhere_location_alert  = "InsertWhere コンパニオンプラグインの展開先を選択してください。\n\n推奨: Ableton ユーザーライブラリ",
     insertwhere_folder_dialog   = "InsertWhere の展開先を選択してください:",
+    insertwhere_replace         = "このフォルダにある InsertWhere.amxd を置き換えますか？",
+    insertwhere_failed          = "InsertWhere.amxd を保存できませんでした。フォルダのアクセス権と空き容量を確認してください。",
     insertwhere_success = "インストール完了！\n\nより使いやすくするために、デフォルトテンプレートに InsertWhere を含めることをお勧めします。\n\nInsertWhere の詳細については、トレイの「マニュアル 📖」ボタンからドキュメントサイトをご覧ください。\n\n素晴らしいデバイスを作ってくれた Mat Zo に感謝！",
 
     -- Cheat menu
     cheat_title  = "不思議なオーラに包まれた...",
     cheat_prompt = "チートコードを入力",
+    sample_open_query = "サンプルを開きますか？ 現在のプロジェクトの変更を先に保存してください。",
+    sample_open_failed = "サンプルの準備または起動ができませんでした。Live、アクセス権、空き容量を確認してください。",
 
     -- AppleScript
     rightclick_sleep_error = "AppleScript のスリープ処理に失敗しました",
@@ -801,10 +755,17 @@ Ableton Live のウィンドウが前面のとき、ダブル右クリックで�
     -- Jumpstart (LESmain)
     jumpstart_mismatch          = "LES が起動スクリプトの不一致を検出しました。\n\n旧バージョンからアップグレード中の場合は正常です。起動スクリプトを修復しますか？",
     jumpstart_success           = "起動スクリプトの修復が完了しました。変更を反映するには LES を再起動してください。",
-    jumpstart_failure           = "起動スクリプトの修復に失敗しました。~/.les のアクセス権限を確認するか、ディレクトリを削除してから再試行してください。",
+    jumpstart_failure           = "起動スクリプトを修復できませんでした。~/.les は削除せず、バックアップを取ってからアクセス権と空き容量を確認し、再試行してください。",
     jumpstart_continue_warning  = "LES の動作を保証できません。LES を終了しますか？",
   },
 }
+
+for language, messages in pairs(require("util.localemenu")) do
+  for key, value in pairs(messages) do strings[language][key] = value end
+end
+for language, messages in pairs(require("ai.privacystrings")) do
+  for key, value in pairs(messages) do strings[language][key] = value end
+end
 
 --- Global localization function.
 --- Returns the UI string for `key` in the current language (_G.uiLanguage).

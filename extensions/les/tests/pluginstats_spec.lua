@@ -1,5 +1,6 @@
 -- SPDX-License-Identifier: MIT
 
+package.path = package.path .. ";extensions/les/?.lua"
 local json = require("dkjson")
 
 local function harness(initial, failure)
@@ -11,6 +12,7 @@ local function harness(initial, failure)
         ShellCreateDirectory = function() end,
         print = function() end,
         hs = {
+            fs = {lock=function() return not state.busy end},
             json = {encode = function(value) return json.encode(value) end, decode = function(raw)
                 local value, _, err = json.decode(raw)
                 if err then error(err) end
@@ -33,6 +35,7 @@ local function harness(initial, failure)
                     state.temp = content
                     return true
                 end,
+                flush = function() return failure ~= "flush" end,
                 close = function()
                     if failure == "close" then return nil, "disk full" end
                     return true
@@ -54,6 +57,28 @@ local function harness(initial, failure)
 end
 
 describe("plugin statistics boundary and persistence", function()
+    it("retries a busy usage write with fresh data and does not count the burst twice",function()
+        local stats,state=harness([[{"Lead":{"use_count":4}}]])
+        state.busy=true
+        stats.recordUse("Lead")
+        stats.recordUse("Lead")
+        state.timers[1]()
+        assert.are.equal(0,state.writes)
+        assert.are.equal(2,#state.timers)
+        state.busy=false
+        state.disk=[[{"Lead":{"use_count":7}}]]
+        state.timers[2]()
+        assert.are.equal(9,json.decode(state.disk).Lead.use_count)
+        assert.are.equal(1,state.writes)
+    end)
+    it("merges a favorite with another writer's recent usage even while the cache is hot",function()
+        local stats,state = harness([[{"Lead":{"use_count":2}}]])
+        assert.are.equal(2,stats.get("Lead").use_count)
+        state.disk = [[{"Lead":{"use_count":3},"Bass":{"favorited":true}}]]
+        assert.is_true(stats.toggleFavorite("Lead"))
+        assert.are.equal(3,json.decode(state.disk).Lead.use_count)
+        assert.is_true(stats.isFavorite("Bass"))
+    end)
     it("sanitizes malformed records, numeric fields and favorite flags", function()
         local stats = harness([[{"Broken":"bad","Lead":{"use_count":"oops","last_used_at":1e300,
             "added_at":-1,"favorited":"yes"},"Bass":{"use_count":3.9,"favorited":true}}]])
@@ -93,7 +118,15 @@ describe("plugin statistics boundary and persistence", function()
         assert.are.equal(0, state.writes)
     end)
 
-    for _, failure in ipairs({"close", "rename"}) do
+    it("does not replace an unexpected collection with a new favorite list", function()
+        local initial = '[{"use_count":7}]'
+        local stats, state = harness(initial)
+        assert.is_false(stats.toggleFavorite("Lead"))
+        assert.are.equal(initial, state.disk)
+        assert.are.equal(0, state.writes)
+    end)
+
+    for _, failure in ipairs({"flush", "close", "rename"}) do
         it("keeps the persisted favorite and cached state after " .. failure .. " fails", function()
             local initial = [[{"Lead":{"use_count":3,"favorited":false}}]]
             local stats, state = harness(initial, failure)

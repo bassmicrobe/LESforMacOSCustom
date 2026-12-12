@@ -4,6 +4,7 @@
 local openai = require("ai.openai")
 local pluginStats = require("tracking.pluginstats")
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
 local utf8text = require("util.utf8text")
 
 local recommend = {}
@@ -266,13 +267,17 @@ local function fetchRecommendations(extra)
         -- panel can never be stranded on a nil/empty reply.
         if err or type(reply) ~= "string" or reply == "" then
             local errMsg = err and L("ai_request_failed") or L("ai_empty_response")
-            print("[LES][ai.recommend] reply error: " .. tostring(err or "empty response"))
+            if err == "consent_cancelled" then errMsg = L("ai_consent_cancelled") end
+            if err == "credential_failed" then errMsg = L("ai_credential_failed") end
+            print("[LES][ai.recommend] no reply")
             requestWebview:evaluateJavaScript(
                 string.format("setError('%s');recommendRequestResult(false);", jsEscape(errMsg)))
         else
             requestWebview:evaluateJavaScript(
                 string.format("setMarkdown('%s');recommendRequestResult(true);", jsEscape(reply)))
         end
+    end, "recommend", function()
+        return _webview == requestWebview and _requestGeneration == requestGeneration
     end)
     return true
 end
@@ -295,6 +300,7 @@ function recommend.open(extra)
 
     _uc = hs.webview.usercontent.new("airecommend")
     _uc:setCallback(function(msg)
+        if not acceptsMessage(msg, _webview) then return end
         if type(msg) ~= "table" or type(msg.body) ~= "table" then return end
         if msg.body.action == "ask" then
             local extraText = type(msg.body.extra) == "string" and msg.body.extra or ""

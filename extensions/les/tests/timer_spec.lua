@@ -49,11 +49,12 @@ rawset(_G, "vstshortcuts", 0)
 rawset(_G, "getLiveHsAppObj", function() return fakeApp end)
 rawset(_G, "strJoinPaths", function(left, right) return left .. "/" .. right end)
 rawset(_G, "GetDataPath", function(path) return "/tmp/les_timer_test/" .. path end)
-rawset(_G, "ShellCreateDirectory", function() end)
+rawset(_G, "ShellCreateDirectory", function() return true end)
 
 local writeCount = 0
 rawset(_G, "ShellOverwriteFile", function()
     writeCount = writeCount + 1
+    return true
 end)
 
 rawset(_G, "trackname", nil)

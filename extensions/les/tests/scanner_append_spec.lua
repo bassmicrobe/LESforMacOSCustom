@@ -3,7 +3,7 @@
 package.path = package.path .. ";extensions/les/?.lua"
 
 local function makeHarness(source)
-    local state = { shiftedLines = 0 }
+    local state = { shiftedLines = 0, reads = 0 }
     local tables = setmetatable({}, { __index = table })
     tables.insert = function(destination, position, value)
         if value ~= nil then
@@ -17,6 +17,7 @@ local function makeHarness(source)
         MenuConfigFile = "menuconfig.ini",
         GetDataPath = function(path) return path end,
         fileToTable = function(_, destination)
+            state.reads = state.reads + 1
             for _, line in ipairs(source) do destination[#destination + 1] = line end
             return true
         end,
@@ -30,6 +31,39 @@ local function makeHarness(source)
 end
 
 describe("scanner menuconfig appends", function()
+    it("does not replace a menu with an incomplete pair, even when every addition is new", function()
+        local scanner, state = makeHarness({"/Utility", "Incomplete", "End"})
+        local count = scanner.appendToMenuconfig({Another = {category="Utility", format="AU"}})
+        assert.is_nil(count)
+        assert.is_nil(state.persisted)
+    end)
+
+    it("counts repeated folders and unquoted queries without treating either as plugin names", function()
+        local scanner, state = makeHarness({"/Utility", "A", "B", "/Utility", "C", '"C" vst', "End"})
+        local info = {category="Utility", format="AU"}
+        local count = scanner.appendToMenuconfig({A=info,B=info,C=info})
+        assert.are.equal(1, count)
+        assert.are.equal(1, state.reads)
+        assert.matches('\nB\n"B"',table.concat(state.persisted, "\n"))
+    end)
+
+    it("does not confuse a custom search query with another plugin's display name", function()
+        local scanner, state = makeHarness({"/Utility", "Custom", "Another", "End"})
+        local count = scanner.appendToMenuconfig({Another = {category="Utility", format="AU"}})
+        assert.are.equal(1, count)
+        assert.are.equal(1, state.reads)
+        assert.is_truthy(state.persisted)
+    end)
+
+    it("does not turn malformed metadata into menu commands", function()
+        for _, name in ipairs({"bad\nname", "End ; footer", ";Comment", "Readme", "/Category"}) do
+            local scanner, state = makeHarness({"End"})
+            local count = scanner.appendToMenuconfig({[name] = {category="Utility", format="VST3"}})
+            assert.is_nil(count)
+            assert.is_nil(state.persisted)
+        end
+    end)
+
     it("appends before a comment-bearing End marker while preserving its text", function()
         for _, marker in ipairs({ "  End  ", "End ; required terminator", "End; required terminator" }) do
             local scanner, state = makeHarness({ "/Utility", "Endorphin", '"Endorphin"', marker, "; Footer" })
@@ -80,6 +114,7 @@ describe("scanner menuconfig appends", function()
 
         assert.is_nil(err)
         assert.are.equal(1000, count)
+        assert.are.equal(1, state.reads)
         assert.are.same({ "; Existing header", "/Utility", "Existing Utility", '"Existing Utility"' },
             { table.unpack(state.persisted, 1, 4) })
         assert.are.equal("New Utility 0001", state.persisted[8])

@@ -142,7 +142,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy,
     HSRazerDevice *manager = (__bridge HSRazerDevice *)refcon;
 
     // Make sure the manager still exists:
-    if (manager == nil) {
+    if (manager == nil || !manager.isValid || !manager.eventTap) {
         //NSLog(@"[hs.razer] Aborting Event Tap Callback, because manager no longer exists.");
         return event; // Allow the event to pass through unmodified
     }
@@ -172,6 +172,7 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy,
 
 - (void)setupEventTap
 {
+    if (self.eventTap || !self.isValid) return;
     if (!self.scrollWheelID) {
         NSLog(@"[hs.razer] The device does not have a scroll wheel ID, so aborting event tap setup.");
         return;
@@ -194,6 +195,11 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy,
         NSLog(@"[hs.razer] Failed to create the event tap.");
     } else {
         CFRunLoopSourceRef source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, self.eventTap, 0);
+        if (!source) {
+            [self destroyEventTap];
+            NSLog(@"[hs.razer] Could not attach the event tap to the run loop.");
+            return;
+        }
         CFRunLoopAddSource(CFRunLoopGetCurrent(), source, kCFRunLoopCommonModes);
         CFRelease(source);
 
@@ -203,12 +209,13 @@ static CGEventRef eventTapCallback(CGEventTapProxy proxy,
 
 - (void)destroyEventTap
 {
-    if (self.eventTap){
-        if (CGEventTapIsEnabled(self.eventTap)) {
-            CGEventTapEnable(self.eventTap, false);
-        }
-        CFRelease(self.eventTap);
-    }
+    // Both device removal and Lua GC call this method.
+    CFMachPortRef tap = self.eventTap;
+    if (!tap) return;
+    self.eventTap = NULL;
+    if (CGEventTapIsEnabled(tap)) CGEventTapEnable(tap, false);
+    CFMachPortInvalidate(tap);
+    CFRelease(tap);
 }
 
 #pragma mark - hs.razer: Keyboard Backlight Placeholders

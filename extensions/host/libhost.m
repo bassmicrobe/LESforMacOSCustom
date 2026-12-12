@@ -8,6 +8,7 @@
 @import Darwin.Mach.mach_host ;
 @import Darwin.Mach.task_info ;
 @import Darwin.Mach.task ;
+#import "LESOpenAIKey.h"
 
 /// hs.host.addresses() -> table
 /// Function
@@ -708,7 +709,46 @@ static int hs_vramSize(lua_State *L) {
     return 1;
 }
 
+static LSRefTable hostRefTable = LUA_NOREF;
+
+// Private LES bridge. Run blocking SecItem calls off the app thread. The
+// callback remains bound to the Lua instance that initiated the operation.
+static int lesOpenAIKey(lua_State *L) {
+    LuaSkin *skin = [LuaSkin sharedWithState:L];
+    [skin checkArgs:LS_TSTRING, LS_TSTRING | LS_TNIL, LS_TSTRING | LS_TNIL, LS_TFUNCTION, LS_TBREAK];
+    NSString *action = [skin toNSObjectAtIndex:1];
+    NSString *ref = lua_isnil(L, 2) ? nil : [skin toNSObjectAtIndex:2];
+    NSString *key = lua_isnil(L, 3) ? nil : [skin toNSObjectAtIndex:3];
+    if (![action isKindOfClass:NSString.class] || (ref && ![ref isKindOfClass:NSString.class]) ||
+        (key && ![key isKindOfClass:NSString.class])) return luaL_error(L, "Invalid credential input");
+    const LSRefTable table = hostRefTable;
+    const int callback = [skin luaRef:table atIndex:4];
+    const LSGCCanary canary = [skin createGCCanary];
+    const LESKeyStore store = { SecItemAdd, SecItemCopyMatching, SecItemDelete };
+    dispatch_queue_t worker = dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0);
+    dispatch_async(worker, ^{
+        NSString *result = LESKeyRun(store, action, ref, key);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (![skin checkGCCanary:canary]) {
+                if (result && [action isEqualToString:@"add"]) {
+                    dispatch_async(worker, ^{ LESKeyRun(store, @"delete", result, nil); });
+                }
+                return;
+            }
+            _lua_stackguard_entry(skin.L);
+            [skin pushLuaRef:table ref:callback];
+            [skin luaUnref:table ref:callback];
+            lua_pushboolean(skin.L, result != nil);
+            if (result) [skin pushNSObject:result]; else lua_pushnil(skin.L);
+            [skin protectedCallAndError:@"LES credential callback" nargs:2 nresults:0];
+            _lua_stackguard_exit(skin.L);
+        });
+    });
+    return 0;
+}
+
 static const luaL_Reg hostlib[] = {
+    {"_lesOpenAIKey",                lesOpenAIKey},
     {"addresses",                    hostAddresses},
     {"names",                        hostNames},
     {"localizedName",                hostLocalizedName},
@@ -730,7 +770,7 @@ static const luaL_Reg hostlib[] = {
 int luaopen_hs_libhost(lua_State* L) {
     LuaSkin *skin = [LuaSkin sharedWithState:L];
 
-    [skin registerLibrary:"hs.host" functions:hostlib metaFunctions:nil];
+    hostRefTable = [skin registerLibrary:"hs.host" functions:hostlib metaFunctions:nil];
 
     return 1;
 }

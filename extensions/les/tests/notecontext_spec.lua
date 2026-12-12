@@ -22,7 +22,10 @@ local function createHarness(kind, options)
         end },
         webview = { usercontent = { new = function()
             return { setCallback = function(self, callback)
-                state.message = callback
+                local index = #state.views + 1
+                state.message = function(msg)
+                    callback({webView = state.views[index], frameInfo = {mainFrame = true, securityOrigin = {protocol = "", host = ""}}, body = msg.body})
+                end
                 return self
             end }
         end } },
@@ -83,6 +86,17 @@ end
 
 for _, kind in ipairs({ "projectnotes", "tracknotes" }) do
     describe(kind .. " project-switch confirmation", function()
+        it("ignores queued notes from a previous project window", function()
+            local harness = createHarness(kind)
+            local previous = harness.message
+            harness.views[1].closeCallback("closing")
+            harness.switch("New Project")
+            previous({body = {action = "add", text = "previous", track = "Lead"}})
+            assert.is_nil(harness.saved["New Project"])
+            assert.is_nil(harness.saved["Old Project"])
+            harness.add("current")
+            assert.are.equal("current", harness.savedBody("New Project"))
+        end)
         it("reports unreadable notes instead of opening a misleading empty panel", function()
             local harness = createHarness(kind, {initialReadError = true})
             assert.are.equal(0, #harness.views)

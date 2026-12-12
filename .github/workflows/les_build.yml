@@ -18,7 +18,7 @@ permissions:
 jobs:
   build:
     name: Release build smoke test
-    runs-on: macos-14
+    runs-on: macos-15
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -30,7 +30,7 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
-          xcode-version: '15.4'
+          xcode-version: '16.4'
 
       - name: Build release configuration
         shell: bash
@@ -41,9 +41,14 @@ jobs:
             -workspace Hammerspoon.xcworkspace \
             -scheme Release \
             -configuration Release \
-            -destination platform=macOS \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/LESBuild" \
+            CODE_SIGN_IDENTITY=- \
             GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO \
             GCC_TREAT_WARNINGS_AS_ERRORS=NO \
             CLANG_ENABLE_CODE_COVERAGE=NO \
             MACOSX_DEPLOYMENT_TARGET=12.0 \
             build | tee "${LOG_NAME}"
+
+      - name: Check bundled policy and isolated macOS tests
+        run: bash scripts/test-les-macos.sh "$RUNNER_TEMP/LESBuild"

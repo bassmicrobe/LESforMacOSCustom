@@ -8,6 +8,9 @@
 
 require("globals.constants")
 require("helpers")
+local backupName = require("util.backupname")
+local credentials = require("ai.credentials")
+local guard = require("util.fileguard")
 
 -- TODO: use default keys to allow repairing the settings
 --       file without forcing a complete rewrite of its values
@@ -72,8 +75,9 @@ settingsManager = {
   ["notifyhourly"]            = { ["value"] = nil, ["default"] = "1"  , ["type"] = "bin",
                                   ["desc"] = { "Show a macOS notification each time the current project session reaches a new hour" } },
   ["openaikey"]               = { ["value"] = nil, ["default"] = "未設定", ["type"] = "str",
-                                  ["desc"] = { "OpenAI API key for AI features (chat assistant, plugin recommendations, etc.)",
-                                               "Get your key at https://platform.openai.com/api-keys" } },
+                                  ["desc"] = { "Legacy OpenAI key. Use Settings to store your key in Keychain." } },
+  ["openaikeyref"]            = { ["value"] = nil, ["default"] = "", ["type"] = "str",
+                                  ["desc"] = { "Keychain reference, not an API key. Manage via Settings only." } },
   ["openaimodel"]             = { ["value"] = nil, ["default"] = "gpt-4o-mini", ["type"] = "str",
                                   ["desc"] = { "OpenAI model name used for AI features",
                                                "Examples: gpt-4o-mini, gpt-4o, gpt-4.1-mini" } },
@@ -171,10 +175,9 @@ end
 --- machine-written and full-line ';' comments are handled by
 --- isLesIniSkippableLine, so str values (API keys, model names) round-trip
 --- intact. Used by both load() and the writers so disk == memory == reloaded.
----@param key string
 ---@param raw string|number|nil
 ---@return string
-local function normalizeIni(key, raw)
+local function normalizeIni(raw)
   local v = tostring(raw or ""):match("^%s*(.-)%s*$") or ""
   return (v:gsub("%c", ""))
 end
@@ -187,7 +190,7 @@ end
 ---@param val string|number|nil
 ---@return string
 local function formatSettingsLine(key, val)
-  return key .. " = " .. normalizeIni(key, val)
+  return key .. " = " .. normalizeIni(val)
 end
 
 -- Skip blank / full-line comment / legacy "End" terminator only (not substring "End" in values).
@@ -224,7 +227,7 @@ function settingsManager.load(self, fileTable)
     local key, _val = line:match("^(%w+)%s*=%s*(.-)$")
     if key and type(self[key]) == "table" then
       local sType = self[key]["type"]
-      _val = normalizeIni(key, _val)
+      _val = normalizeIni(_val)
       -- Legacy AHK-style `key = val ; comment` support ONLY for non-string
       -- types. Truncate at the FIRST ';' (numeric values never contain a
       -- literal ';', so any ';' is a trailing comment, even without preceding
@@ -233,10 +236,9 @@ function settingsManager.load(self, fileTable)
       if sType ~= "str" then
         local sc = _val:find(";")
         if sc then
-          _val = normalizeIni(key, _val:sub(1, sc - 1))
+          _val = normalizeIni(_val:sub(1, sc - 1))
         end
       end
-      print(string.format("%s found", key))
       -- Wrap validate+setVal so no validator/setter bug can os.exit() at boot.
       -- A malformed numeric line leaves the value nil → init() backfills it.
       if isValidSettingValue(self[key], _val) then
@@ -264,7 +266,7 @@ function settingsManager.map(self)
   -- Sensitive keys (C5): never copy into _G or _G.LES_CONFIG. The API key must
   -- only be reachable via settingsManager["openaikey"]["value"] so it can't leak
   -- through global-state dumps / accidental logging of the config table.
-  local SENSITIVE = { openaikey = true }
+  local SENSITIVE = { openaikey = true, openaikeyref = true }
 
   -- Defensively clear any stale plaintext of a sensitive key from BOTH global
   -- tables BEFORE the copy loop. A same-VM reload (e.g. after the user deletes
@@ -292,11 +294,15 @@ end
 --- helpers (C4) live in helpers.lua, which is required before settings; guard
 --- with type()=="function" so settings still loads if they aren't present yet.
 local function secureSettingsFiles()
-  if type(SetSecureDirMode) == "function" then
-    SetSecureDirMode(ScriptUserPath)
+  if type(SetSecureDirMode) == "function" and not SetSecureDirMode(ScriptUserPath) then
+    print("[settings] could not secure settings directory")
+    return false
   end
   if type(SetSecureFileMode) == "function" and ioIsFilePresent(GetDataPath(ConfigFile)) then
-    SetSecureFileMode(GetDataPath(ConfigFile))
+    if not SetSecureFileMode(GetDataPath(ConfigFile)) then
+      print("[settings] could not secure settings file")
+      return false
+    end
   end
 
   -- Older versions created timestamped backups using the default umask. Secure
@@ -307,7 +313,9 @@ local function secureSettingsFiles()
       -- and Lua 5.4 close value, by iterating directly inside the protected call.
       for file in hs.fs.dir(ScriptUserPath) do
         if type(file) == "string" and file:match("^settings_%d+%.ini$") then
-          SetSecureFileMode(strJoinPaths(ScriptUserPath, file))
+          if not SetSecureFileMode(strJoinPaths(ScriptUserPath, file)) then
+            print("[settings] retained backup cannot be secured")
+          end
         end
       end
     end)
@@ -315,6 +323,38 @@ local function secureSettingsFiles()
       print("[settings] unable to secure retained backups: " .. tostring(scanError))
     end
   end
+  return true
+end
+
+-- Parse into fresh records. A failed migration must not partially change
+-- the running configuration, and a form should reflect the file it edits.
+local function parseSettings(manager, lines)
+  local candidate = setmetatable({}, {__index = manager})
+  for key, record in pairs(manager) do
+    if type(record) == "table" then
+      candidate[key] = {type = record.type, default = record.default, desc = record.desc}
+    end
+  end
+  candidate:load(lines)
+  -- An older complete configuration must not be backed up just to add a
+  -- Keychain marker: that would create another copy of the plaintext key.
+  if candidate.openaikeyref.value == nil then candidate.openaikeyref.value = "" end
+  return candidate
+end
+
+local function revision(lines)
+  local ok, digest = pcall(function() return hs.hash.SHA256(table.concat(lines, "\n")) end)
+  if ok and type(digest) == "string" and digest ~= "" then return digest end
+  print("[settings] could not determine settings revision")
+  return nil
+end
+
+function settingsManager.readSnapshot(self)
+  local lines = {}
+  if not fileToTable(GetDataPath(ConfigFile), lines) then return nil end
+  local version = revision(lines)
+  if not version then return nil end
+  return parseSettings(self, lines), version
 end
 
 --- Backfill missing settings into settings.ini. Existing lines whose key is
@@ -324,9 +364,8 @@ end
 --- init() re-attempts the load at most once.
 ---@param self table
 ---@param _depth integer|nil  internal recursion depth (do not pass externally)
-function settingsManager.init(self, _depth)
+local function initialize(self, _depth)
   _depth = _depth or 0
-  ShellCreateDirectory(ScriptUserPath)
 
   -- Create new settings file if it doesn't exist
   if ioIsFilePresent(GetDataPath(ConfigFile)) == false then
@@ -343,7 +382,7 @@ function settingsManager.init(self, _depth)
   end
   -- Apply permissions on every startup, including already-valid files created
   -- by older versions where no write/backfill would otherwise occur.
-  secureSettingsFiles()
+  if not secureSettingsFiles() then return false end
 
   -- Read settings file and load it (always under ~/.les/, never CWD-relative)
   local settingsFile = {}
@@ -353,8 +392,7 @@ function settingsManager.init(self, _depth)
   end
   -- Only replace loaded values after a successful read. A transient read error
   -- must not erase the working configuration or trigger a destructive backfill.
-  self:bind()
-  self:load(settingsFile)
+  local candidate = parseSettings(self, settingsFile)
 
   -- Check if every settings value has been loaded from the configuration file
   local valuesAllLoaded = true
@@ -362,7 +400,7 @@ function settingsManager.init(self, _depth)
   for key, val in pairs(self) do
     -- We're only interested in inspecting values, not functions
     if type(val) == "table" then
-      if self:getVal(key) == nil then
+      if candidate:getVal(key) == nil then
         valuesAllLoaded = false
         table.insert(valuesPending, key)
         print(string.format("settingsManager.init(): unable to load \"%s\", not defined in settings.ini", key))
@@ -378,16 +416,16 @@ function settingsManager.init(self, _depth)
       return false
     end
 
-    -- Backup current settings file. Only when it exists (avoids spamming an
-    -- empty timestamped backup on first run), secure the copy to 600 (it holds
-    -- the OpenAI key and ShellCopy writes at the default umask = 644), and prune
-    -- old backups so they cannot accumulate without bound.
+    -- Never replace a user's nonempty configuration without a private backup.
     local srcPath = strJoinPaths(ScriptUserPath, "settings.ini")
-    if ioIsFilePresent(srcPath) then
-      local backupPath = strJoinPaths(ScriptUserPath,
-        string.format("settings_%d.ini", math.floor(hs.timer.secondsSinceEpoch())))
-      ShellCopy(srcPath, backupPath)
-      if type(SetSecureFileMode) == "function" then SetSecureFileMode(backupPath) end
+    if #settingsFile > 0 then
+      local backupPath = backupName(hs.timer.secondsSinceEpoch(), function(stamp)
+        return strJoinPaths(ScriptUserPath, string.format("settings_%d.ini", stamp))
+      end, hs.fs)
+      if not backupPath or ShellCopy(srcPath, backupPath, true) ~= true then
+        print("[settings] backup failed; keeping original configuration")
+        return false
+      end
 
       -- Keep only the 5 most recent settings_<epoch>.ini backups. Index hs.fs
       -- INSIDE the pcall closure so a missing hs.fs (e.g. test env) is caught
@@ -440,7 +478,6 @@ function settingsManager.init(self, _depth)
         -- Add newline to distinguish between each setting
         table.insert(settingsFile, "")
       end
-      print(string.format("settingsManager.init(): setting \"%s\" to \"%s\" in settings table", skey, tostring(sval)))
     end
 
     -- Flush settings file to disk
@@ -451,9 +488,15 @@ function settingsManager.init(self, _depth)
     secureSettingsFiles()
     print("settingsManager.init(): flushed settings.ini to disk, reattempting to load configuration file")
     -- Re-load configuration file and hope 'valuesAllLoaded' is true this time
-    return self:init(_depth + 1)
+    return initialize(self, _depth + 1)
   end
+  for key, record in pairs(candidate) do self[key] = record end
   return true
+end
+
+function settingsManager.init(self)
+    ShellCreateDirectory(ScriptUserPath)
+    return guard(_ENV, GetDataPath(ConfigFile), function() return initialize(self, 0) end)
 end
 
 -- This is the closest thing we have to a real setVal, current setVal
@@ -466,12 +509,11 @@ end
 -- out of the global state and keep it distinct from settings
 -- values, it's going to be a bit of a mess...
 
-function settingsManager.writeVal(self, key, val)
+local function writeSingle(self, key, val)
     if type(key) ~= "string" or not isValidSettingValue(self[key], val) then
       print("[settings] writeVal: invalid key or value; keeping current settings")
       return false
     end
-    ShellCreateDirectory(ScriptUserPath)
     local settingsFile = {}
     if not fileToTable(GetDataPath(ConfigFile), settingsFile) then
       print("[settings] writeVal: unable to read settings.ini; keeping current settings")
@@ -501,12 +543,19 @@ function settingsManager.writeVal(self, key, val)
     return ok
 end
 
+function settingsManager.writeVal(self, key, val)
+    if key == "openaikey" or key == "openaikeyref" then return false end
+    ShellCreateDirectory(ScriptUserPath)
+    return guard(_ENV, GetDataPath(ConfigFile), function() return writeSingle(self, key, val) end)
+end
+
 --- Apply many settings in one read/write of settings.ini (avoids races and is safer for the GUI).
 --- Only keys that exist on settingsManager as a value table are applied; others are ignored.
 ---@param self table
 ---@param kv table<string, string|number>  key -> raw value from the settings webview
----@return boolean ok
-function settingsManager.writeFromGui(self, kv)
+---@param expectedRevision string|nil
+---@return boolean ok, string|nil revisionOrError
+local function writeBatch(self, kv, expectedRevision)
     if type(kv) ~= "table" then
       print("[settings] writeFromGui: kv is not a table (" .. tostring(type(kv)) .. ")")
       return false
@@ -514,6 +563,8 @@ function settingsManager.writeFromGui(self, kv)
     local validPatch = {}
     for key, val in pairs(kv) do
       if type(key) == "string" and type(self[key]) == "table" then
+        if key == "openaikey" and val ~= "未設定" and val ~= "" then return false end
+        if key == "openaikeyref" and val ~= "" and not credentials.validRef(val) then return false end
         if not isValidSettingValue(self[key], val) then
           -- Never log raw input: even a malformed field may contain a secret.
           print("[settings] writeFromGui: invalid value for " .. key .. "; keeping current settings")
@@ -523,22 +574,29 @@ function settingsManager.writeFromGui(self, kv)
       end
     end
     if next(validPatch) == nil then return false end
-    ShellCreateDirectory(ScriptUserPath)
     local settingsFile = {}
     if not fileToTable(GetDataPath(ConfigFile), settingsFile) then
       print("[settings] writeFromGui: unable to read settings.ini; keeping current settings")
       return false
     end
 
+    if expectedRevision and revision(settingsFile) ~= expectedRevision then
+      return false, "conflict"
+    end
+
     local function applyOneKey(key, val)
         if type(key) ~= "string" or type(self[key]) ~= "table" then return end
         local replaced = false
+        -- A legacy file may include duplicate, indented assignments that the
+        -- strict reader ignores. Scrub those as well when moving/clearing a key.
+        local sensitive = key == "openaikey" or key == "openaikeyref"
+        local pattern = sensitive and "^%s*(%w+)%s*=" or "^(%w+)%s*="
         for idx = 1, #settingsFile, 1 do
             local line = settingsFile[idx]
             if line == nil or isLesIniSkippableLine(line) then
                 goto continue_gui_write_loop
             end
-            local lineKey = line:match("^(%w+)%s*=")
+            local lineKey = line:match(pattern)
             if lineKey == key then
                 settingsFile[idx] = formatSettingsLine(key, val)
                 replaced = true
@@ -556,8 +614,10 @@ function settingsManager.writeFromGui(self, kv)
         nPatch = nPatch + 1
     end
 
+    local nextRevision = expectedRevision and revision(settingsFile)
+    if expectedRevision and not nextRevision then return false end
     local outPath = GetDataPath(ConfigFile)
-    print(string.format("[settings] writeFromGui: writing %d keys to %s", nPatch, tostring(outPath)))
+    print(string.format("[settings] writeFromGui: writing %d keys", nPatch))
     if not tableToFile(outPath, settingsFile) then
       print("[settings] writeFromGui: tableToFile failed (disk full or permission?) path=" .. tostring(outPath))
       return false
@@ -569,53 +629,35 @@ function settingsManager.writeFromGui(self, kv)
     -- (disk == memory == reloaded). pcall keeps a setter bug from bubbling up
     -- out of a GUI save.
     for key, val in pairs(validPatch) do
-        local ok, err = pcall(function() self:setVal(key, normalizeIni(key, val)) end)
+        local ok, err = pcall(function() self:setVal(key, normalizeIni(val)) end)
         if not ok then
             print(string.format("[settings] writeFromGui: setVal failed for %q: %s", key, tostring(err)))
         end
     end
-    return true
+    return true, nextRevision
+end
+
+function settingsManager.writeFromGui(self, kv, expectedRevision)
+    ShellCreateDirectory(ScriptUserPath)
+    return guard(_ENV, GetDataPath(ConfigFile), function() return writeBatch(self, kv, expectedRevision) end)
 end
 
 function settingsManager.parse(self)
-  -- We are relying on module.init further down the line to make sure
-  -- this code path isn't erroneously called again
-  if ioIsFilePresent(GetDataPath("resources/firstrun.txt")) == false then
-    if HSMakeQuery(programName, L("settings_startup_query")) == true then
-      settingsManager:writeVal("addtostartup", "1")
-    else
-      settingsManager:writeVal("addtostartup", "0")
-    end
+  if not ioIsFilePresent(GetDataPath("resources/firstrun.txt")) then
+    local wanted = HSMakeQuery(programName, L("settings_startup_query")) and "1" or "0"
+    if not self:writeVal("addtostartup", wanted) then return false end
+    self:setVal("addtostartup", wanted)
   end
 
-  if settingsManager:getVal("pianorollmacro") == nil
-     or hs.keycodes.map[
-        -- We need to explicitly make sure that it is passed as a string
-        -- as possible evaluation as a number will return the keycode mapped by
-        -- index rather than corresponding keyboard key
-        tostring(settingsManager:getVal("pianorollmacro"))
-      ] == nil
-     and _G.nomacro == nil
-  then
-    -- there is an alternate error message here because the generic one confused too many people.
-    HSMakeAlert(programName, L("settings_pianoroll_error"), true, "critical")
-    ShellNSOpen(strJoinPaths(ScriptUserPath, "settings.ini"), "TextEdit")
-    _G.nomacro = true
-  else
-    -- We're not doing the assignment through setVal because
-    -- while "pianorollmacro" _is_ stored as a string, we substitute
-    -- the global from the configuration value to its equivalent hammerspoon
-    -- mapping code, which is numerical and _not_ the same as the
-    -- configuration value
-    --
-    -- TODO: Make the corresponding keycode a distinct variable so we can offer
-    --       reset capabilities
-    settingsManager["pianorollmacro"]["value"] =
-      tonumber(
-        hs.keycodes.map[
-          tostring(settingsManager:getVal("pianorollmacro"))
-        ]
-      )
-    _G.nomacro = false
+  -- Always disable an unavailable key, even on a second parse. A fresh read
+  -- supplies the original key name again; only the runtime map needs a code.
+  local key = self:getVal("pianorollmacro")
+  local code = key and hs.keycodes.map[tostring(key)]
+  local invalid = type(code) ~= "number"
+  if invalid and not _G.nomacro then
+    HSMakeAlert(programName, L("settings_pianoroll_error"), true, "warning")
   end
+  self.pianorollmacro.value = not invalid and code or nil
+  _G.nomacro = invalid
+  return true
 end

@@ -12,31 +12,65 @@
 
 -- this is a seperate eventtap event for the piano roll macro and contains all of the piano roll macro functionality.
 
-_G.buttonstatevar = false
+local gesture
+local event = hs.eventtap.event
+
+local function mousePosition()
+    local point = hs.mouse.absolutePosition()
+    return {x = point.x, y = point.y}
+end
+
+local function sendClick(action, kind, point, count)
+    event.newMouseEvent(kind, point):setProperty(event.properties.mouseEventClickState, count):post(action.app)
+end
+
+local function cancelGesture()
+    local current = gesture
+    gesture = nil
+    _G.keyhandlervar = false
+    keyhandlerevent:stop()
+    if current and current.down then
+        sendClick(current, event.types.leftMouseUp, current.point, 2)
+    end
+end
+
+local function focusedLive()
+    if not threadsenabled or not _G.keyhandlervar then return nil end
+    local window = hs.window.focusedWindow()
+    local app = window and window:application()
+    if app and isHsAppObjLive(app) then return app end
+end
+
+local function secondDown(action)
+    sendClick(action, event.types.leftMouseDown, action.point, 2)
+    gesture = {app = action.app, point = action.point, down = true}
+end
+
 local keyHandler = function(e)
-    local buttonstate = e:getButtonState(0)
-    local buttonstate2 = e:getButtonState(1)
-    local clickState = hs.eventtap.event.properties.mouseEventClickState
-    if buttonstate == true and _G.buttonstatevar == false then
-        _G.buttonstatevar = true
-        local point = hs.mouse.absolutePosition()
-        point["__luaSkinType"] = nil
-        hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseDown"], point):setProperty(clickState, 1)
-            :post()
-        hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseUp"], point):setProperty(clickState, 1):post()
-        -- Defer the clickState=2 mousedown by ~6ms WITHOUT blocking the main
-        -- thread. keyHandler runs as a synchronous eventtap callback, so the old
-        -- hs.timer.usleep(6000) stalled the run loop on every click. The gap is
-        -- load-bearing: macOS needs it to register the synthetic double-click.
+    local app = focusedLive()
+    if not app or (gesture and gesture.app:pid() ~= app:pid()) then
+        cancelGesture()
+        return false
+    end
+    local pressed = e:getButtonState(0)
+    if pressed and not gesture then
+        local action = {app = app, point = mousePosition()}
+        gesture = action
+        sendClick(action, event.types.leftMouseDown, action.point, 1)
+        sendClick(action, event.types.leftMouseUp, action.point, 1)
+        -- Leave a gap for double-click recognition without blocking the event tap.
         hs.timer.doAfter(0.006, function()
-            hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseDown"], point):setProperty(clickState, 2)
-                :post()
+            if gesture ~= action then return end
+            local front = focusedLive()
+            if not front or front:pid() ~= action.app:pid() then return cancelGesture() end
+            secondDown(action)
         end)
-    elseif buttonstate == false and _G.buttonstatevar == true then
-        _G.buttonstatevar = false
-        local point = hs.mouse.absolutePosition()
-        point["__luaSkinType"] = nil
-        hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseUp"], point):setProperty(clickState, 2):post()
+    elseif not pressed and gesture then
+        -- A rapid release may precede the timer. Complete the pair in order.
+        local action = gesture
+        if not action.down then secondDown(action) end
+        gesture = nil
+        sendClick(action, event.types.leftMouseUp, mousePosition(), 2)
         if _G.pressingshit == true then
             _G.shitvar = 1
         end
@@ -77,15 +111,15 @@ modifierHandler = hs.eventtap.new({keyDownType, keyUpType, flagsChangedType}, fu
     -- piano keycode compare and return early (avoids getFlags()/iteration
     -- on every keystroke in this high-frequency hot path).
     if eventtype == keyDownType then
-        if e:getKeyCode() == _G.pianorollmacro and _G.keyhandlervar == false then
+        if e:getKeyCode() == _G.pianorollmacro and not _G.keyhandlervar
+            and threadsenabled and isLiveFocused() then
             _G.keyhandlervar = true
             keyhandlerevent:start()
         end
         return false
     elseif eventtype == keyUpType then
         if e:getKeyCode() == _G.pianorollmacro and _G.keyhandlervar == true then
-            _G.keyhandlervar = false
-            keyhandlerevent:stop()
+            cancelGesture()
         end
         return false
     end
@@ -104,6 +138,13 @@ modifierHandler = hs.eventtap.new({keyDownType, keyUpType, flagsChangedType}, fu
     return false
 end)
 
-if _G.nomacro == false then
-    modifierHandler:start()
+-- Called when focus is lost, or the configured key changes mid-gesture.
+function _G.refreshPianoShortcut()
+    cancelGesture()
+    _G.pressingshit = false
+    if threadsenabled and not _G.nomacro and isLiveFocused() then
+        modifierHandler:start()
+    else
+        modifierHandler:stop()
+    end
 end

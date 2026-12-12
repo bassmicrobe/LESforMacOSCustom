@@ -1,4 +1,5 @@
 #import "MJLua.h"
+#import "LESLocalization.h"
 #import "MJConsoleWindowController.h"
 #import "MJUserNotificationManager.h"
 #import "MJConfigUtils.h"
@@ -119,7 +120,7 @@ static int core_consoleontop(lua_State* L) {
 /// Returns:
 ///  * None
 static int core_openabout(lua_State* __unused L) {
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    LESActivate();
     [[NSApplication sharedApplication] orderFrontStandardAboutPanel:nil];
     return 0;
 }
@@ -134,7 +135,7 @@ static int core_openabout(lua_State* __unused L) {
 /// Returns:
 ///  * None
 static int core_openpreferences(lua_State* __unused L) {
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    LESActivate();
     [[MJPreferencesWindowController singleton] showWindow: nil];
 
     return 0 ;
@@ -165,7 +166,7 @@ static int core_closepreferences(lua_State* __unused L) {
 ///  * None
 static int core_openconsole(lua_State* L) {
     if (!(lua_isboolean(L,1) && !lua_toboolean(L, 1)))
-        [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+        LESActivate();
     [[MJConsoleWindowController singleton] showWindow: nil];
     return 0;
 }
@@ -736,7 +737,7 @@ static int core_openConsoleOnDockClick(lua_State* L) {
 /// Returns:
 ///  * None
 static int core_focus(lua_State* L) {
-    [[NSApplication sharedApplication] activateIgnoringOtherApps:YES];
+    LESActivate();
     return 0;
 }
 
@@ -866,7 +867,7 @@ void MJLuaReplace(void) {
 # pragma mark - Lua environment lifecycle, low level
 
 static int MJLuaAtPanic(lua_State *L) {
-    HSNSLOG(@"LUA_AT_PANIC: %s", lua_tostring(L, -1)) ;
+    HSNSLOG(@"Lua panic");
     if (oldPanicFunction)
         return oldPanicFunction(L) ;
     else
@@ -892,6 +893,16 @@ void MJLuaAlloc(void) {
 }
 
 // Configure a Lua environment that has already been created by LuaSkin
+static void LESStartupError(lua_State *L, NSString *message) {
+    lua_settop(L, 0);
+    NSAlert *alert = [NSAlert new];
+    alert.messageText = LESLocalized(@"LES could not start", @"LES を起動できませんでした");
+    alert.informativeText = message;
+    alert.alertStyle = NSAlertStyleCritical;
+    [alert runModal];
+    [NSApp terminate:nil];
+}
+
 void MJLuaInit(void) {
     LuaSkin *skin = [LuaSkin sharedWithState:NULL] ;
     lua_State* L = skin.L;
@@ -902,16 +913,12 @@ void MJLuaInit(void) {
 
     lua_setglobal(L, "hs");
 
-    int loadresult = luaL_loadfile(L, [[[NSBundle mainBundle] pathForResource:@"setup" ofType:@"lua"] fileSystemRepresentation]);
-    if (loadresult != 0) {
+    NSString *setup = [NSBundle.mainBundle pathForResource:@"setup" ofType:@"lua"];
+    if (!setup || luaL_loadfile(L, setup.fileSystemRepresentation) != LUA_OK) {
         HSNSLOG(@"Unable to load setup.lua from bundle. Terminating");
-        NSAlert *alert = [[NSAlert alloc] init];
-        [alert addButtonWithTitle:@"OK"];
-        [alert setMessageText:@"Hammerspoon installation is corrupted"];
-        [alert setInformativeText:@"Please re-install Hammerspoon"];
-        [alert setAlertStyle:NSAlertStyleCritical];
-        [alert runModal];
-        [[NSApplication sharedApplication] terminate: nil];
+        LESStartupError(L, LESLocalized(@"Reinstall the app. Its startup script is missing or unreadable.",
+                                       @"起動スクリプトが見つからないか読み込めません。アプリを再インストールしてください。"));
+        return;
     }
 
     lua_pushstring(L, [[[NSBundle mainBundle] pathForResource:@"extensions" ofType:nil] fileSystemRepresentation]);
@@ -924,35 +931,20 @@ void MJLuaInit(void) {
     lua_pushboolean(L, [[NSUserDefaults standardUserDefaults] boolForKey:HSAutoLoadExtensions]);
 
     if (lua_pcall(L, 8, 2, 0) != LUA_OK) {
-        NSString *errorMessage = [NSString stringWithFormat:@"%s", lua_tostring(L, -1)] ;
-        lua_pop(L, 1); // Pop the error message off the stack
-        HSNSLOG(@"Error running setup.lua:%@", errorMessage);
-        NSAlert *alert = [[NSAlert alloc] init];
-        [alert addButtonWithTitle:@"OK"];
-        [alert setMessageText:@"Hammerspoon initialization failed"];
-        [alert setInformativeText:errorMessage];
-        [alert setAlertStyle:NSAlertStyleCritical];
-        [alert runModal];
-    } else {
-        if (lua_gettop(L) != 2 || lua_type(L, -1) != LUA_TFUNCTION || lua_type(L, -2) != LUA_TFUNCTION) {
-            NSString *debugPart = [NSString stringWithFormat:@"setup.lua returned this: %d:%d:%d", lua_gettop(L), (lua_gettop(L) >= 1) ? lua_type(L, -1) : -10, (lua_gettop(L) >= 2) ? lua_type(L, -2) : -10];
-
-            NSString *errorMessage = [NSString stringWithFormat:@"setup.lua failed to return the two items it is supposed to.\nThis is a severe bug. We would really appreciate your help in getting this fixed - please relaunch Hammerspoon so a crash report can be uploaded, then contact the Hammerspoon developers via GitHub."];
-            NSAlert *alert = [[NSAlert alloc] init];
-            [alert addButtonWithTitle:@"OK"];
-            [alert setMessageText:@"Critical startup failure bug"];
-            [alert setInformativeText:errorMessage];
-            [alert setAlertStyle:NSAlertStyleCritical];
-            [alert runModal];
-
-            [skin logBreadcrumb:[NSString stringWithFormat:@"setup.lua returned incorrectly: %@", debugPart]];
-
-            // Fall through this, so we crash, so we can get the crash report
-        }
-        evalfn = [skin luaRef:refTable];
-        completionsForWordFn = [skin luaRef:refTable];
-        [skin logBreadcrumb:@"setup.lua completed"];
+        HSNSLOG(@"Error running setup.lua");
+        LESStartupError(L, LESLocalized(@"Check your Lua configuration and restart the app.",
+                                       @"Lua の設定を確認し、アプリを再起動してください。"));
+        return;
     }
+    if (lua_gettop(L) != 2 || !lua_isfunction(L, -1) || !lua_isfunction(L, -2)) {
+        HSNSLOG(@"Invalid setup.lua return values");
+        LESStartupError(L, LESLocalized(@"The startup script returned invalid data. Reinstall the app.",
+                                       @"起動スクリプトの応答が不正です。アプリを再インストールしてください。"));
+        return;
+    }
+    evalfn = [skin luaRef:refTable];
+    completionsForWordFn = [skin luaRef:refTable];
+    [skin logBreadcrumb:@"setup.lua completed"];
 }
 
 // Accessibility State Callback:

@@ -446,16 +446,15 @@ _G.pausebutton = hs.eventtap.new({hs.eventtap.event.types.keyDown, hs.eventtap.e
 
     if keycode == KEYCODE_1 and eventtype == hs.eventtap.event.types.keyDown then
         local mods = hs.eventtap.checkKeyboardModifiers()
-        if mods.cmd and mods.shift then
-            if threadsenabled == true then
+        if mods.cmd and mods.shift and isLiveFocused() then
+            if threadsenabled then
+                _G.macrosPaused = true
                 disablemacros()
-                appwatcher:stop()
-                -- Show paused HUD (stays longer to indicate persistent state)
                 if showStatusHUD      then showStatusHUD("paused", 3.0) end
                 if updateMenuBarState then updateMenuBarState("paused")  end
-            else
+            elseif _G.macrosPaused then
+                _G.macrosPaused = false
                 enablemacros()
-                appwatcher:start()
                 -- showStatusHUD("active") is already called inside enablemacros()
             end
         end

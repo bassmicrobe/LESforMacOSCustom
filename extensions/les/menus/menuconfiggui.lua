@@ -4,26 +4,34 @@
 local menuConfigWebview = nil
 local menuConfigUC = nil
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
 local validation = require("util.menuconfigvalidation")
+local menuFormat = require("util.menuconfigformat")
+local menuLayout = require("util.menuconfiglayout")
+local withFileGuard = require("util.fileguard")
+local writeAtomic = require("util.atomicfile")
+local backupName = require("util.backupname")
 local ABLETON_CATEGORIES = require("menus.builtindevices")
 
 local function readMenuConfig()
     local path = strJoinPaths(ScriptUserPath, "menuconfig.ini")
     local f = io.open(path, "r")
-    if not f then return "" end
+    if not f then return nil end
     local content = f:read("*a")
-    f:close()
+    if not f:close() or not content or not utf8.len(content) then return nil end
     return content
 end
 
 local function writeMenuConfig(content)
     local path = strJoinPaths(ScriptUserPath, "menuconfig.ini")
 
-    -- Back up before overwriting because the flat model cannot preserve nested
-    -- subcategories or separators. Keep the 5 most recent backups.
-    if ioIsFilePresent(path) and type(ShellCopy) == "function" then
-        local backupPath = string.format("%s.%d.bak", path, math.floor(hs.timer.secondsSinceEpoch()))
-        if not ShellCopy(path, backupPath) then return false end
+    -- Back up both kinds of save. Keep the 5 most recent backups.
+    if type(ShellCopy) ~= "function" then return false end
+    do
+        local backupPath = backupName(hs.timer.secondsSinceEpoch(), function(stamp)
+            return string.format("%s.%d.bak", path, stamp)
+        end, hs.fs)
+        if not backupPath or not ShellCopy(path, backupPath) then return false end
         -- Index hs.fs inside the pcall closure so a missing hs.fs is caught.
         local ok, cleanupError = pcall(function()
             local baks = {}
@@ -33,37 +41,16 @@ local function writeMenuConfig(content)
                 end
             end
             table.sort(baks)
-            for i = 1, #baks - 5 do os.remove(strJoinPaths(ScriptUserPath, baks[i])) end
+            for i = 1, #baks - 5 do
+                if not os.remove(strJoinPaths(ScriptUserPath, baks[i])) then
+                    print("[menuconfiggui] unable to remove an old backup")
+                end
+            end
         end)
         if not ok then print("[menuconfiggui] backup cleanup failed: " .. tostring(cleanupError)) end
     end
 
-    -- Atomic write with temp-file cleanup on any failure.
-    local tmpPath = path .. ".tmp"
-    local f = io.open(tmpPath, "w")
-    if not f then return false end
-    local written = f:write(content)
-    local closed = f:close()
-    if not written or not closed then
-        os.remove(tmpPath)
-        return false
-    end
-    if not os.rename(tmpPath, path) then
-        os.remove(tmpPath)
-        return false
-    end
-    return true
-end
-
--- Detect structures that the flat editor would remove when saving.
-local function hasUnsupportedStructure(text)
-    for line in ((text or "") .. "\n"):gmatch("([^\n]*)\n") do
-        local t = line:match("^%s*(.-)%s*$")
-        if t:sub(1, 2) == "//" or t == ".." or t == "--" or t == "—" then
-            return true
-        end
-    end
-    return false
+    return writeAtomic(path, content, _ENV)
 end
 
 local function tableToJson(v)
@@ -113,11 +100,13 @@ local function buildDataJson(data)
     for _, cat in ipairs(data.categories or {}) do
         local plugParts = {}
         for _, p in ipairs(cat.plugins or {}) do
+            local row = data.structured and string.format('"row":%d,', p.row) or ""
             plugParts[#plugParts + 1] = string.format(
-                '{"name":%s,"query":%s}', tableToJson(p.name), tableToJson(p.query))
+                '{%s"name":%s,"query":%s}', row, tableToJson(p.name), tableToJson(p.query))
         end
+        local identity = data.structured and string.format('"id":%d,"depth":%d,', cat.id, cat.depth) or ""
         catParts[#catParts + 1] = string.format(
-            '{"name":%s,"plugins":[%s]}', tableToJson(cat.name), table.concat(plugParts, ","))
+            '{%s"name":%s,"plugins":[%s]}', identity, tableToJson(cat.name), table.concat(plugParts, ","))
     end
     return string.format('{"comments":%s,"categories":[%s],"nocategory":%s}',
         commentsJson, table.concat(catParts, ","), nocatJson)
@@ -161,79 +150,6 @@ local function injectAbletonCategories(data)
     end
 end
 
-local function parseMenuConfig(text)
-    local comments    = {}
-    local categories  = {}
-    local nocategory  = {}
-    -- false means nocategory mode, preserving plugins before the first header.
-    local currentCat  = false
-    local pendingName = nil
-
-    for line in (text .. "\n"):gmatch("([^\n]*)\n") do
-        local t = line:match("^%s*(.-)%s*$")
-        if t:sub(1, 1) == ";" then
-            comments[#comments + 1] = t
-        elseif t == "" or t == "End" or t == ".." or t == "--" then
-            goto continue
-        elseif t:sub(1, 2) == "//" then
-            local name = t:sub(3)
-            currentCat = {name = name, plugins = {}}
-            categories[#categories + 1] = currentCat
-            pendingName = nil
-        elseif t:sub(1, 1) == "/" then
-            local name = t:sub(2)
-            if name == "nocategory" then
-                currentCat = false
-            else
-                currentCat = {name = name, plugins = {}}
-                categories[#categories + 1] = currentCat
-            end
-            pendingName = nil
-        elseif t:sub(1, 1) == '"' then
-            local query = t:match('^"(.*)"$') or t:sub(2, -2)
-            if pendingName then
-                local entry = {name = pendingName, query = query}
-                if currentCat then
-                    currentCat.plugins[#currentCat.plugins + 1] = entry
-                elseif currentCat == false then
-                    nocategory[#nocategory + 1] = entry
-                end
-                pendingName = nil
-            end
-        else
-            pendingName = t
-        end
-        ::continue::
-    end
-    return {comments = comments, categories = categories, nocategory = nocategory}
-end
-
-local function serializeMenuConfig(data)
-    local lines = {}
-    for _, c in ipairs(data.comments or {}) do
-        lines[#lines + 1] = c
-    end
-    lines[#lines + 1] = ""
-    for _, cat in ipairs(data.categories or {}) do
-        lines[#lines + 1] = "/" .. cat.name
-        for _, p in ipairs(cat.plugins or {}) do
-            lines[#lines + 1] = p.name
-            lines[#lines + 1] = '"' .. p.query .. '"'
-            lines[#lines + 1] = ""
-        end
-    end
-    if #(data.nocategory or {}) > 0 then
-        lines[#lines + 1] = "/nocategory"
-        for _, p in ipairs(data.nocategory) do
-            lines[#lines + 1] = p.name
-            lines[#lines + 1] = '"' .. p.query .. '"'
-            lines[#lines + 1] = ""
-        end
-    end
-    lines[#lines + 1] = "End"
-    return table.concat(lines, "\n")
-end
-
 local function escapeForJSSQ(s)
     s = s:gsub("\\", "\\\\")
     s = s:gsub("'",  "\\'")
@@ -261,6 +177,13 @@ local function jsLiteral(value)
 end
 
 local function buildMenuConfigHTML(parsedData, availablePlugins)
+    local savePolicy = parsedData.structured and table.concat({
+        "<label id='mcLayoutLabel'>" .. escapeHtml(L("menuconfig_layout")),
+        "<select id='mcLayout' onchange='markDirty()'>",
+        "<option value='preserve'>" .. escapeHtml(L("menuconfig_keep_layout")) .. "</option>",
+        "<option value='flatten'>" .. escapeHtml(L("menuconfig_flatten")) .. "</option>",
+        "</select></label>",
+    }) or ""
     local dataLiteral  = escapeForJSSQ(buildDataJson(parsedData))
     local vst3Literal  = escapeForJSSQ(buildAvailableJson(availablePlugins))
     local i18nLiteral = "{" .. table.concat({
@@ -272,6 +195,7 @@ local function buildMenuConfigHTML(parsedData, availablePlugins)
         "saving:" .. jsLiteral(L("menuconfig_saving")), "noResponse:" .. jsLiteral(L("menuconfig_no_response")),
         "unsavedConfirm:" .. jsLiteral(L("menuconfig_unsaved_confirm")), "newerEditsSuffix:" .. jsLiteral(L("menuconfig_newer_edits_suffix")),
         "pickerEmpty:" .. jsLiteral(L("menuconfig_picker_empty")),
+        "flattenConfirm:" .. jsLiteral(L("menuconfig_flatten_confirm")),
     }, ",") .. "}"
 
     local css = [[
@@ -303,7 +227,7 @@ body{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,sans-serif;b
 .pr:hover{border-color:#45475a}
 .pr.dov{border-color:#89b4fa;background:#252537}
 .ph{color:#45475a;font-size:14px;flex-shrink:0;cursor:grab}
-.pn{flex:1;font-size:12px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pn{flex:1;font-size:12px;min-width:0;overflow-wrap:anywhere}
 .pmv{background:#2a2a3e;border:1px solid #45475a;color:#a6adc8;border-radius:4px;padding:2px 4px;font-size:11px;cursor:pointer;flex-shrink:0;max-width:100px}
 .pmv:focus{outline:none;border-color:#89b4fa}
 .prm,.pmord{background:none;border:none;color:#a6adc8;cursor:pointer;font-size:12px;flex-shrink:0;min-width:28px;min-height:28px;padding:3px 6px}
@@ -340,12 +264,11 @@ body{color-scheme:dark;font-family:-apple-system,BlinkMacSystemFont,sans-serif;b
 .pi-fmt-v3{background:#89b4fa;color:#1e1e2e}
 button:focus-visible,input:focus-visible,select:focus-visible,[role="button"]:focus-visible,[role="option"]:focus-visible{outline:2px solid #f5c2e7;outline-offset:2px}
 button:disabled{opacity:.45;cursor:default}
-@media(max-width:560px){
-  #mcLeft{width:128px}
-  .pr{flex-wrap:wrap}
-  .pn{min-width:0}
-  .pmv{order:5;flex:1 1 100%;width:100%;min-width:0;max-width:100%;margin-top:2px}
-  .ph{display:none}
+#mcRight.compact .pr{flex-wrap:wrap}
+#mcRight.compact .pn{min-width:0;white-space:normal;overflow-wrap:anywhere}
+#mcRight.compact .pmv{order:5;flex:1 1 100%;width:100%;min-width:0;max-width:100%;margin-top:2px}
+#mcRight.compact .ph{display:none}
+@media(max-width:670px){
   .btn{padding:7px 11px}
 }
 ]]
@@ -363,6 +286,7 @@ var saving=false;
 var editRevision=0;
 var savingRevision=null;
 var lastPickerFocus=null;
+]], menuLayout.script, [[
 
 function setSaveEnabled(){var b=document.getElementById('mcSave');if(b)b.disabled=!dirty||saving;}
 function markDirty(){editRevision+=1;dirty=true;setSaveEnabled();}
@@ -375,10 +299,10 @@ function escH(s){
 }
 function fmt1(template,value){return String(template).replace('%s',String(value));}
 
-function render(){rl();rr();}
+function render(){dsrc=-1;rl();rr();}
 
 function rl(){
-  var h='';
+  var h='',labels=categoryLabels();
   for(var i=0;i<state.categories.length;i++){
     var c=state.categories[i];
     var a=(i===sel)?'active':'';
@@ -387,7 +311,8 @@ function rl(){
     h+='<button type="button" class="arr" aria-label="'+escH(fmt1(i18n.moveUp,c.name))+'" onclick="event.stopPropagation();cup('+i+')">&#9650;</button>';
     h+='<button type="button" class="arr" aria-label="'+escH(fmt1(i18n.moveDown,c.name))+'" onclick="event.stopPropagation();cdn('+i+')">&#9660;</button>';
     h+='</div>';
-    h+='<span class="ci-name">'+escH(c.name)+'</span>';
+    var parent=labels[i].parent;
+    h+='<span class="ci-name">'+(parent?'<small>'+escH(parent)+' ›</small>':'')+escH(c.name)+'</span>';
     h+='<span class="ci-cnt">('+c.plugins.length+')</span>';
     h+='<button type="button" class="ci-ren" aria-label="'+escH(fmt1(i18n.rename,c.name))+'" onclick="event.stopPropagation();rncat('+i+')">&#9998;</button>';
     h+='</div>';
@@ -401,9 +326,9 @@ function rl(){
 }
 
 function rr(){
-  var plugins,title;
+  var plugins,title,labels=categoryLabels();
   if(sel>=0&&sel<state.categories.length){
-    plugins=state.categories[sel].plugins;title=state.categories[sel].name;
+    plugins=state.categories[sel].plugins;title=labels[sel].name;
   } else {
     plugins=state.nocategory;title=i18n.uncategorized;
   }
@@ -414,19 +339,20 @@ function rr(){
   var opts='<option value="">'+escH(i18n.movePlaceholder)+'</option>';
   if(sel>=0){
     for(var j=0;j<state.categories.length;j++){
-      if(j!==sel)opts+='<option value="c'+j+'">'+escH(state.categories[j].name)+'</option>';
+      if(j!==sel)opts+='<option value="c'+j+'">'+escH(labels[j].name)+'</option>';
     }
     opts+='<option value="n">'+escH(i18n.uncategorized)+'</option>';
   } else {
     for(var j=0;j<state.categories.length;j++){
-      opts+='<option value="c'+j+'">'+escH(state.categories[j].name)+'</option>';
+      opts+='<option value="c'+j+'">'+escH(labels[j].name)+'</option>';
     }
   }
   var h='';
   if(!plugins.length)h='<div class="empty">'+escH(i18n.noPlugins)+'</div>';
   for(var i=0;i<plugins.length;i++){
     var p=plugins[i];
-    h+='<div class="pr" data-plugin-index="'+i+'" draggable="true" ondragstart="dss(event,'+i+')" ondragover="dso(event)" ondragleave="dsl(event)" ondrop="dsd(event,'+i+')">';
+    h+='<div class="pr" data-plugin-index="'+i+'" draggable="true" ondragstart="dss(event,'+i+')" ondragend="dsrc=-1" '+
+      'ondragover="dso(event)" ondragleave="dsl(event)" ondrop="dsd(event,'+i+')">';
     h+='<span class="ph">≡</span><span class="pn">'+escH(p.name)+'</span>';
     h+='<button type="button" class="pmord" aria-label="'+escH(fmt1(i18n.moveUp,p.name))+'" onclick="pup('+i+')">&#9650;</button>';
     h+='<button type="button" class="pmord" aria-label="'+escH(fmt1(i18n.moveDown,p.name))+'" onclick="pdn('+i+')">&#9660;</button>';
@@ -439,18 +365,8 @@ function rr(){
 
 function sc(i){sel=i;render();focusCategory(i);}
 
-function cup(i){
-  if(i<=0)return;
-  var t=state.categories[i];state.categories[i]=state.categories[i-1];state.categories[i-1]=t;
-  if(sel===i)sel=i-1;else if(sel===i-1)sel=i;
-  markDirty();render();focusCategory(i-1);
-}
-function cdn(i){
-  if(i>=state.categories.length-1)return;
-  var t=state.categories[i];state.categories[i]=state.categories[i+1];state.categories[i+1]=t;
-  if(sel===i)sel=i+1;else if(sel===i+1)sel=i;
-  markDirty();render();focusCategory(i+1);
-}
+function cup(i){moveFolder(i,-1);}
+function cdn(i){moveFolder(i,1);}
 
 function rncat(i){
   var cur=state.categories[i].name;
@@ -471,17 +387,20 @@ function addcat(){
 function mvp(pi,s){
   var v=s.value;if(!v)return;s.value='';
   var arr=sel>=0?state.categories[sel].plugins:state.nocategory;
-  var p=arr.splice(pi,1)[0];
-  if(v==='n'){state.nocategory.push(p);}
-  else{var ci=parseInt(v.slice(1));state.categories[ci].plugins.push(p);}
+  var target=v==='n'?-1:Number(v.slice(1));
+  if(!arr[pi]||target===sel||(v!=='n'&&(!/^c\d+$/.test(v)||!state.categories[target])))return;
+  var remaining=arr.filter(function(_,i){return i!==pi;});
+  state.categories=state.categories.map(function(c,i){
+    if(i===sel)return Object.assign({},c,{plugins:remaining});
+    return i===target?Object.assign({},c,{plugins:c.plugins.concat(arr[pi])}):c;
+  });
+  if(sel<0)state.nocategory=remaining;
+  if(target<0)state.nocategory=state.nocategory.concat(arr[pi]);
   markDirty();render();
+  if(remaining.length)focusPlugin(Math.min(pi,remaining.length-1));else focusCategory(sel);
 }
 
-function rmp(pi){
-  var p=state.categories[sel].plugins.splice(pi,1)[0];
-  state.nocategory.push(p);
-  markDirty();render();
-}
+function rmp(pi){mvp(pi,{value:'n'});}
 
 function pup(i){
   var arr=sel>=0?state.categories[sel].plugins:state.nocategory;
@@ -503,15 +422,20 @@ function dso(e){e.preventDefault();e.currentTarget.classList.add('dov');}
 function dsl(e){e.currentTarget.classList.remove('dov');}
 function dsd(e,i){
   e.preventDefault();e.currentTarget.classList.remove('dov');
-  if(dsrc===i)return;
+  var source=dsrc;dsrc=-1;
   var arr=sel>=0?state.categories[sel].plugins:state.nocategory;
-  var item=arr.splice(dsrc,1)[0];arr.splice(i,0,item);
-  markDirty();rr();
+  if(source===i||!arr[source]||!arr[i])return;
+  var next=arr.slice();next.splice(i,0,next.splice(source,1)[0]);
+  if(sel>=0)state.categories[sel].plugins=next;else state.nocategory=next;
+  markDirty();rr();focusPlugin(i);
 }
 
 var _saveTimer=null;
 function saveData(){
   if(!dirty||saving)return;
+  var selector=document.getElementById('mcLayout');
+  var layout=selector?selector.value:'preserve';
+  if(layout==='flatten'&&!confirm(i18n.flattenConfirm))return;
   saving=true;savingRevision=editRevision;setSaveEnabled();
   var toast=document.getElementById('mcToast');
   toast.textContent=i18n.saving;toast.className='tbusy';
@@ -520,7 +444,7 @@ function saveData(){
     saveResult(false,i18n.noResponse);
   },5000);
   window.webkit.messageHandlers.lesMenuConfig.postMessage(
-    JSON.stringify({action:'save',data:state}));
+    JSON.stringify({action:'save',data:state,layout:layout}));
 }
 function cancelData(){
   if(saving)return;
@@ -565,10 +489,9 @@ function setAvailablePlugins(plugins,error){
 }
 function renderPicker(q){
   var q2=q.toLowerCase().trim();
-  var already={};
-  if(sel>=0)state.categories[sel].plugins.forEach(function(p){already[p.name]=1;});
+  var already=new Set(sel>=0?state.categories[sel].plugins.map(function(p){return p.name;}):[]);
   var filtered=vst3All.filter(function(p){
-    return !already[p.name]&&(q2===''||p.name.toLowerCase().indexOf(q2)>=0||
+    return !already.has(p.name)&&(q2===''||p.name.toLowerCase().indexOf(q2)>=0||
       (p.category||'').toLowerCase().indexOf(q2)>=0);
   });
   var h='';
@@ -584,13 +507,17 @@ function renderPicker(q){
 function addFromPicker(name){
   if(sel<0)return;
   if(state.categories[sel].plugins.some(function(p){return p.name===name;})){closePicker();return;}
-  state.nocategory=state.nocategory.filter(function(p){return p.name!==name;});
-  state.categories[sel].plugins.push({name:name,query:name});
+  var existing=state.nocategory.find(function(p){return p.name===name;});
+  state.nocategory=state.nocategory.filter(function(p){return p!==existing;});
+  state.categories[sel].plugins=state.categories[sel].plugins.concat(existing||{name:name,query:name});
   markDirty();
   closePicker();
-  rr(); // right pane only — much faster than full render()
-  var ci=document.querySelectorAll('#mcCatList .ci');
-  if(sel>=0&&ci[sel]){var cnt=ci[sel].querySelector('.ci-cnt');if(cnt)cnt.textContent='('+state.categories[sel].plugins.length+')';}
+  if(existing)rl();
+  rr();
+  if(!existing){
+    var ci=document.querySelectorAll('#mcCatList .ci');
+    if(ci[sel]){var cnt=ci[sel].querySelector('.ci-cnt');if(cnt)cnt.textContent='('+state.categories[sel].plugins.length+')';}
+  }
 }
 document.addEventListener('keydown',function(e){
   var picker=document.getElementById('picker');
@@ -613,13 +540,15 @@ render();setSaveEnabled();
     return table.concat({
         "<!DOCTYPE html><html lang='" .. escapeHtml(L("locale_code")) .. "'><head><meta charset='UTF-8'>",
         "<meta name='viewport' content='width=device-width,initial-scale=1'>",
-        "<style>", css, "</style></head><body>",
-        "<div id='mcHdr'><h1>" .. escapeHtml(L("menuconfig_title")) .. "</h1></div>",
+        "<style>", css, menuLayout.css, "</style></head><body>",
+        "<div id='mcHdr'><h1>" .. escapeHtml(L("menuconfig_title")) .. "</h1>" .. savePolicy .. "</div>",
         "<div id='mcBody'>",
         "  <div id='mcLeft'>",
         "    <div id='mcCatList'></div>",
         "    <button type='button' id='mcAddCat' onclick='addcat()'>" .. escapeHtml(L("menuconfig_add_category")) .. "</button>",
         "  </div>",
+        "  <div id='mcDivider' role='separator' tabindex='0' aria-orientation='vertical' aria-controls='mcLeft'",
+        "       aria-label='" .. escapeHtml(L("menuconfig_resize")) .. "' title='" .. escapeHtml(L("menuconfig_resize")) .. "'></div>",
         "  <div id='mcRight'>",
         "    <div id='mcRightHdr'></div>",
         "    <div id='mcPlugList'></div>",
@@ -668,22 +597,16 @@ function openMenuConfigGUI()
     end
     menuConfigUC = nil
     local rawContent = readMenuConfig()
-    local parsedData = parseMenuConfig(rawContent)
-
-    -- Warn if the file uses nested sub-categories / separators the flat editor
-    -- cannot represent: saving will flatten them. The original is auto-backed-up
-    -- in writeMenuConfig, but the user should know before editing.
-    if hasUnsupportedStructure(rawContent) and type(HSMakeAlert) == "function" then
-        HSMakeAlert(programName, L("menuconfig_unsupported_warning"), true, "warning")
+    local parsedData = rawContent and menuFormat.parse(rawContent)
+    if not parsedData then
+        HSMakeAlert(programName, L("menuconfig_read_failed"), true, "warning")
+        return
     end
 
     menuConfigUC = hs.webview.usercontent.new("lesMenuConfig")
     menuConfigUC:setCallback(function(msg)
-        local bodyRaw = msg
-        if type(msg) == "table" and msg.body ~= nil then
-            bodyRaw = msg.body
-        end
-        local decoded, body = pcall(hs.json.decode, bodyRaw)
+        if not acceptsMessage(msg, menuConfigWebview) then return end
+        local decoded, body = pcall(hs.json.decode, msg.body)
         if not decoded or type(body) ~= "table" then
             if menuConfigWebview then
                 menuConfigWebview:evaluateJavaScript("saveResult(false," .. jsLiteral(L("settings_validation_failed")) .. ")")
@@ -692,37 +615,49 @@ function openMenuConfigGUI()
         end
         local action = body.action
         if action == "save" then
-            local newData = validation.normalize(body.data, parsedData.comments)
+            local template = parsedData.structured and parsedData.layout or nil
+            local layout = body.layout ~= "flatten" and template or nil
+            local validMode = body.layout == nil or body.layout == "preserve" or body.layout == "flatten"
+            local newData = validMode and validation.normalize(body.data, parsedData.comments, template, body.layout == "flatten")
             if not newData then
                 if menuConfigWebview then
-                    menuConfigWebview:evaluateJavaScript("saveResult(false," .. jsLiteral(L("settings_validation_failed")) .. ")")
+                    local key = body.layout == "flatten" and "menuconfig_flatten_invalid" or "settings_validation_failed"
+                    menuConfigWebview:evaluateJavaScript("saveResult(false," .. jsLiteral(L(key)) .. ")")
                 end
                 return
             end
-            local newContent = serializeMenuConfig(newData)
-            local ok = writeMenuConfig(newContent)
+            local newContent = menuFormat.serialize(newData, parsedData.hasReadme, layout)
+            local path = strJoinPaths(ScriptUserPath, "menuconfig.ini")
+            local ok, reason = withFileGuard(_ENV, path, function()
+                -- Compare after taking the scanner's lock, not before.
+                local latest = readMenuConfig()
+                if latest ~= rawContent then return false, latest and "menuconfig_conflict" or "menuconfig_read_failed" end
+                return writeMenuConfig(newContent)
+            end)
             local wv = menuConfigWebview
             if ok then
+                rawContent = newContent
                 -- Only rebuild the live menus AFTER edits are confirmed on disk,
                 -- otherwise a failed write would push the stale file into the menubar.
-                local buildOk, buildError = pcall(buildPluginMenu)
-                local refreshOk, refreshError = false, "skipped because menu building failed"
-                if buildOk then
-                    refreshOk, refreshError = pcall(rebuildRcMenu)
+                local buildOk, result = pcall(buildPluginMenu)
+                local applied = false
+                if buildOk and result ~= false then
+                    local refreshOk, refreshed = pcall(rebuildRcMenu)
+                    applied = refreshOk and refreshed ~= false
                 end
                 if wv then
-                    if buildOk and refreshOk then
+                    if applied then
                         wv:evaluateJavaScript("saveResult(true," .. jsLiteral(L("menuconfig_save_success")) .. ")")
                     else
-                        print("[menuconfiggui] menuconfig.ini was saved, but live menu refresh failed: "
-                            .. tostring(buildOk and refreshError or buildError))
+                        print("[menuconfiggui] menuconfig.ini was saved, but live menu refresh failed")
                         wv:evaluateJavaScript(
                             "saveResult(true," .. jsLiteral(L("menuconfig_partial_success")) .. ",true)"
                         )
                     end
                 end
             elseif wv then
-                wv:evaluateJavaScript("saveResult(false," .. jsLiteral(L("menuconfig_save_failed")) .. ")")
+                local key = reason == "busy" and "menuconfig_busy" or reason or "menuconfig_save_failed"
+                wv:evaluateJavaScript("saveResult(false," .. jsLiteral(L(key)) .. ")")
             end
         elseif action == "cancel" then
             closeGui()
@@ -776,8 +711,9 @@ function openMenuConfigGUI()
             }
         end
     end
-    -- Pre-create Ableton categories if missing
-    injectAbletonCategories(parsedData)
+    -- Structured files already have a deliberate layout. Offer missing
+    -- built-ins through the picker without inserting extra root folders.
+    if not parsedData.structured then injectAbletonCategories(parsedData) end
     menuConfigWebview:html(buildMenuConfigHTML(parsedData, availablePlugins))
     menuConfigWebview:show()
     menuConfigWebview:bringToFront()

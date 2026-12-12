@@ -10,21 +10,12 @@
 local settingsWebview = nil
 local settingsUC = nil
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
+local credentials = require("ai.credentials")
 
+local retention = require("util.retention")
 local function sLog(msg)
-    -- Only log in debug mode (avoids unbounded debug.log growth). Secure the
-    -- file to 600 on creation: it lives in ~/.les alongside the API key and the
-    -- default umask would otherwise leave it group/other-readable.
-    if _G.enabledebug ~= 1 then return end
-    local path = ScriptUserPath .. "/debug.log"
-    local pre = io.open(path, "r")
-    local existed = pre ~= nil
-    if pre then pre:close() end
-    local f = io.open(path, "a")
-    if not f then return end
-    f:write(os.date("[%H:%M:%S][settingsgui] ") .. tostring(msg) .. "\n")
-    f:close()
-    if not existed and type(SetSecureFileMode) == "function" then SetSecureFileMode(path) end
+    return retention.debug(_ENV, "settingsgui", msg)
 end
 
 -- Distinct marker the GUI puts in the openaikey input when the user clicks '削除'.
@@ -57,7 +48,7 @@ local TOGGLE_DEFS = {
 
 -- AI text settings: {key, labelKey, descKey, placeholderKey}
 local AI_DEFS = {
-    { key = "openaikey", labelKey = "settings_ai_key_label", descKey = "settings_ai_key_desc", placeholderKey = "settings_ai_key_placeholder" },
+    { key = "openaikey", labelKey = "settings_ai_key_label", descKey = "ai_keychain_hint", placeholderKey = "settings_ai_key_placeholder" },
     { key = "openaimodel", labelKey = "settings_ai_model_label", descKey = "settings_ai_model_desc", placeholderKey = "settings_ai_model_placeholder" },
 }
 
@@ -68,25 +59,6 @@ local NUMERIC_DEFS = {
     { key = "bookmarky", labelKey = "settings_numeric_bookmarky_label", descKey = "settings_numeric_bookmarky_desc", step = "1", min = "0", max = "9999" },
 }
 
--- Read the raw (pre-parse) pianorollmacro character from settings.ini
-local function getRawPianorollMacro()
-    local lines = {}
-    local ok = pcall(function() fileToTable(GetDataPath(ConfigFile), lines) end)
-    if not ok then return "`" end
-    for _, line in ipairs(lines) do
-        if type(line) == "string"
-           and line:find("pianorollmacro")
-           and line:find("=")
-           and not line:find("^%s*;")
-        then
-            local val = line:match("=%s*(.*)")
-            if val then
-                return val:match("^%s*(.-)%s*$") or "`"
-            end
-        end
-    end
-    return "`"
-end
 
 --- Escape for use inside double-quoted HTML attributes (settings values, macro key).
 ---@param str string|number|nil
@@ -105,7 +77,9 @@ local function jsLiteral(value)
 end
 
 -- Build the complete offline HTML document for the settings panel.
-local function buildSettingsHTML()
+local function buildSettingsHTML(snapshot)
+    local values = snapshot or settingsManager
+    local ref, legacy = credentials.values(values)
     local cssPath = BundleResourcePath .. "/assets/settings-tw.css"
     local css = ""
     local f = io.open(cssPath, "r")
@@ -117,8 +91,8 @@ local function buildSettingsHTML()
     local toggleRows = {}
     for _, s in ipairs(TOGGLE_DEFS) do
         local val = 0
-        if settingsManager and settingsManager[s.key] then
-            val = settingsManager[s.key]["value"] or 0
+        if values and values[s.key] then
+            val = values[s.key]["value"] or 0
         end
         local checked = (tonumber(val) == 1) and " checked" or ""
         table.insert(toggleRows, table.concat({
@@ -140,8 +114,8 @@ local function buildSettingsHTML()
     local numericRows = {}
     for _, s in ipairs(NUMERIC_DEFS) do
         local val = 0
-        if settingsManager and settingsManager[s.key] then
-            val = settingsManager[s.key]["value"] or 0
+        if values and values[s.key] then
+            val = values[s.key]["value"] or 0
         end
         table.insert(numericRows, table.concat({
             '<div class="settings-row flex items-center justify-between py-2.5 border-b border-surface-border gap-4 last:border-b-0">',
@@ -158,7 +132,7 @@ local function buildSettingsHTML()
         }, ""))
     end
 
-    local macroRaw = getRawPianorollMacro()
+    local macroRaw = values and values.pianorollmacro and values.pianorollmacro.value or "`"
     local macroRow = table.concat({
         '<div class="settings-row flex items-center justify-between py-2.5 border-b border-surface-border gap-4 last:border-b-0">',
         '  <div class="flex-1 min-w-0">',
@@ -175,8 +149,8 @@ local function buildSettingsHTML()
     local aiRows = {}
     for _, s in ipairs(AI_DEFS) do
         local val = ""
-        if settingsManager and settingsManager[s.key] then
-            val = settingsManager[s.key]["value"] or ""
+        if values and values[s.key] then
+            val = values[s.key]["value"] or ""
         end
         -- '未設定' sentinel must never reach the DOM; display it (and an unconfigured key) as empty.
         if tostring(val) == "未設定" then
@@ -191,6 +165,7 @@ local function buildSettingsHTML()
             renderVal = ""
             local hasKey = (val ~= nil and val ~= "" and tostring(val) ~= "未設定")
             placeholder = hasKey and L("settings_ai_key_saved_placeholder") or L("settings_ai_key_placeholder")
+            if ref ~= "" then placeholder = L("ai_keychain_saved") end
         end
         -- For the API key, offer a '削除' affordance: a blank field means
         -- "keep existing", so removing the key needs an explicit clear marker.
@@ -237,6 +212,17 @@ local function buildSettingsHTML()
         "var saving = false;",
         "var editRevision = 0;",
         "var savingRevision = null;",
+        "var keyRevision = 0, savingKeyRevision = null;",
+        "function keyStored(present) {",
+        "  var migration = document.getElementById('key-migration');",
+        "  if (migration) migration.remove();",
+        "  if (savingKeyRevision !== keyRevision) return;",
+        "  var el = document.getElementById('setting-openaikey');",
+        "  el.value = ''; delete el.dataset.clearRequested;",
+        "  el.placeholder = present ? " .. jsLiteral(L("ai_keychain_saved")) .. " : " .. jsLiteral(L("settings_ai_key_placeholder")) .. ";",
+        "  var clear = el.parentElement.querySelector('button');",
+        "  clear.disabled = false; clear.textContent = " .. jsLiteral(L("settings_ai_key_clear")) .. ";",
+        "}",
         "function markDirty() {",
         "  editRevision += 1;",
         "  setDirty(true);",
@@ -244,6 +230,7 @@ local function buildSettingsHTML()
         "// API-key clear affordance: a blank field means 'keep existing',",
         "// so clearing the key needs an explicit marker Lua maps to the default sentinel.",
         "function clearApiKey(btn) {",
+        "  keyRevision++;",
         "  var el = document.querySelector('[data-key=\"openaikey\"]');",
         "  if (!el) return;",
         "  el.value = '';",
@@ -254,6 +241,7 @@ local function buildSettingsHTML()
         "  markDirty();",
         "}",
         "function apiKeyChanged(el) {",
+        "  keyRevision++;",
         "  delete el.dataset.clearRequested;",
         "  var btn = el.parentElement.querySelector('button');",
         "  if (btn) { btn.disabled = false; btn.textContent = " .. jsLiteral(L("settings_ai_key_clear")) .. "; }",
@@ -323,6 +311,7 @@ local function buildSettingsHTML()
         "  // Always stringify: WKWebView → Lua is most reliable as JSON text (nested dicts can break pairs()/keys).",
         "  saving = true;",
         "  savingRevision = editRevision;",
+        "  savingKeyRevision = keyRevision;",
         "  setDirty(dirty);",
         "  // Neutral 'saving' state; the Lua callback reports success/failure via saveResult().",
         "  var btn = document.getElementById('saveBtn');",
@@ -383,6 +372,13 @@ local function buildSettingsHTML()
         "  <section aria-labelledby='settings-section-ai'>",
         "  <h2 id='settings-section-ai' class='text-[11px] font-semibold text-label-muted tracking-wider uppercase pt-4 pb-1.5 border-b border-surface-border mb-0.5'>", escapeHtmlAttr(L("settings_section_ai")), "</h2>",
         table.concat(aiRows, "\n"),
+        legacy and table.concat({
+            "<div id='key-migration' class='py-2.5 text-[13px]'><label>",
+            "<input type='checkbox' data-key='migratekey' onchange='markDirty()'> ",
+            escapeHtmlAttr(L("ai_keychain_migrate")), "</label><p>",
+            escapeHtmlAttr(L("ai_keychain_notice")), "</p></div>",
+        }) or "",
+        "<p class='text-[13px] text-label-dim'>", escapeHtmlAttr(L("ai_send_notice")), "</p>",
         "  </section>",
         "</div>",
 
@@ -457,16 +453,9 @@ local function collectGuiPatchFromData(data)
         return {}
     end
     local canon = canonicalizeWebviewTable(data) or data
-    local dbgKeys = {}
-    for k in pairs(data) do dbgKeys[#dbgKeys+1] = tostring(k) end
-    table.sort(dbgKeys)
-    sLog("data actual keys: " .. table.concat(dbgKeys, ","))
     local patch = {}
     local function pullKey(k)
-        if k == "autoadd" or k == "pianorollmacro" then
-            local smv = settingsManager and settingsManager[k]
-            sLog("pullKey(" .. k .. "): sm=" .. type(smv) .. " canon=" .. tostring(canon[k]) .. " data=" .. tostring(data[k]))
-        end
+        if k == "openaikeyref" or k == "migratekey" then return end
         if type(k) ~= "string" or type(settingsManager[k]) ~= "table" then
             sLog("pullKey EARLY1 k=" .. tostring(k))
             return
@@ -490,6 +479,8 @@ local function collectGuiPatchFromData(data)
             if trimmed == "" or trimmed == "未設定" then
                 return
             end
+            patch[k] = type(v) == "string" and trimmed or false
+            return
         end
         patch[k] = v
     end
@@ -636,28 +627,26 @@ function openSettingsGUI()
         settingsUC = nil
     end
 
+    local snapshot, version = settingsManager:readSnapshot()
+    if not snapshot or not version then
+        HSMakeAlert(programName, L("settings_read_failed"), true, "warning")
+        return
+    end
+
+    local ref, legacy = credentials.values(snapshot)
+    local saving = false
     -- Set up JS→Lua message bridge
     settingsUC = hs.webview.usercontent.new("lesmessages")
     settingsUC:setCallback(function(msg)
-        sLog("callback fired: msg type=" .. type(msg))
-        if msg == nil then
-            sLog("msg is nil, returning")
-            return
-        end
-        local bodyRaw = msg
-        if type(msg) == "table" and msg.body ~= nil then
-            bodyRaw = msg.body
-        end
-        sLog("bodyRaw type=" .. type(bodyRaw) .. " len=" .. tostring(type(bodyRaw)=="string" and #bodyRaw or "n/a"))
-        local body = decodeWebviewMessageBody(bodyRaw)
+        if saving or not acceptsMessage(msg, settingsWebview) then return end
+        local body = decodeWebviewMessageBody(msg.body)
         if not body then
             sLog("decodeWebviewMessageBody returned nil")
             return
         end
         body = canonicalizeWebviewTable(body) or body
         local action = body.action or body.Action
-        sLog("action=" .. tostring(action))
-        if tostring(action or "") ~= "save" then
+        if action ~= "save" then
             return
         end
         local rawData = body.data or body.Data
@@ -685,67 +674,60 @@ function openSettingsGUI()
             return
         end
         local patch = collectGuiPatchFromData(data)
-        local dataKeyCount = 0
-        for _ in pairs(data) do
-            dataKeyCount = dataKeyCount + 1
+        local trigger = patch.pianorollmacro
+        if trigger ~= nil and (type(trigger) ~= "string" or trigger:match("^%s*$")
+            or type(hs.keycodes.map[trigger]) ~= "number") then
+            reportSaveResult(false, L("settings_macro_invalid"))
+            return
         end
-        local patchKeys = {}
-        for k in pairs(patch) do
-            patchKeys[#patchKeys + 1] = k
-        end
-        table.sort(patchKeys)
-        local patchCount = #patchKeys
-        sLog(string.format("data keys=%d patch keys=%d patch=%s", dataKeyCount, patchCount, table.concat(patchKeys, ",")))
-        print(
-            string.format(
-                "[settingsgui] save: data keys=%d patch keys=%d patch=%s",
-                dataKeyCount,
-                patchCount,
-                table.concat(patchKeys, ",")
-            )
-        )
-        if settingsManager and next(patch) ~= nil then
-            print("[settingsgui] save: calling writeFromGui with", patchCount, "keys")
-            local writeCallOk, okWrite = pcall(settingsManager.writeFromGui, settingsManager, patch)
-            sLog("writeFromGui succeeded=" .. tostring(writeCallOk and okWrite == true))
-            if not writeCallOk or not okWrite then
-                -- Report failure to the GUI: red toast, keep dirty=true and the button enabled.
-                reportSaveResult(false, L("settings_write_failed"))
-                HSMakeAlert(
-                    programName,
-                    L("settings_write_failed_alert"),
-                    true,
-                    "critical"
-                )
-                return
+        local migrate = data.migratekey == "1"
+        if settingsManager and (next(patch) ~= nil or migrate) then
+            local patchCount = 0
+            for _ in pairs(patch) do patchCount = patchCount + 1 end
+            if migrate and not patch.openaikey then patchCount = patchCount + 1 end
+            local view = settingsWebview
+            saving = true
+            if patch.openaikey ~= nil or migrate then
+                view:evaluateJavaScript("window._saveTok++;")
+                reportSaveProgress(L("ai_keychain_wait"))
             end
-            reportSaveProgress(L("settings_live_saved_applying"))
-            -- Apply settings IMMEDIATELY. reloadLES() runs in-VM (it rebuilds config
-            -- in-process and does NOT call hs.reload()), so the apply must not depend
-            -- on whether the panel is reopened within the cosmetic teardown window.
-            local okReload, reloadResult = pcall(reloadLES)
-            sLog("reloadLES result=" .. tostring(okReload) .. " value=" .. tostring(reloadResult))
-            -- Verify values made it to memory after reload
-            if settingsManager then
-                local spot = settingsManager["autoadd"] and settingsManager["autoadd"]["value"]
-                sLog("post-reload autoadd in memory=" .. tostring(spot))
-            end
-            if not okReload or reloadResult == false then
-                local reloadError = okReload and "reloadLES returned false" or reloadResult
-                reportRuntimeApplyFailure(reloadError)
-                return
-            end
-            -- Full success requires both disk persistence and runtime application.
-            reportSaveResult(true, string.format(L("settings_save_applied_count"), patchCount))
-            pcall(function()
-                if hs.notify then
-                    hs.notify
-                        .new({ title = programName or "LES", informativeText = L("settings_save_notification") })
-                        :send()
+            local applyError
+            local function commit(safe)
+                if settingsWebview ~= view then return false end
+                local called, saved, result = pcall(settingsManager.writeFromGui, settingsManager, safe, version)
+                if not called then return false end
+                if not saved then return false, result end
+                version = result
+                if safe.openaikeyref ~= nil then
+                    ref, legacy = safe.openaikeyref, nil
+                    pcall(view.evaluateJavaScript, view, "keyStored(" .. tostring(ref ~= "") .. ");")
                 end
-            end)
-            -- Keep the form open: edits can arrive while the bridge response is
-            -- pending, or immediately after success. JS retains their dirty state.
+                reportSaveProgress(L("settings_live_saved_applying"))
+                local okReload, reloadResult = pcall(reloadLES)
+                if not okReload or reloadResult == false then applyError = "reloadLES failed" end
+                return true
+            end
+            local function done(saved, reason, cleanupFailed)
+                saving = false
+                if cleanupFailed then HSMakeAlert(programName, L("ai_keychain_cleanup"), true, "warning") end
+                if settingsWebview ~= view then return end
+                if not saved then
+                    local errors = {conflict="settings_conflict", credential_failed="ai_keychain_failed", busy="settings_busy"}
+                    local code = errors[reason]
+                    reportSaveResult(false, L(code or "settings_write_failed"))
+                    if not code then HSMakeAlert(programName, L("settings_write_failed_alert"), true, "critical") end
+                    return
+                end
+                if applyError then return reportRuntimeApplyFailure(applyError) end
+                local message = string.format(L("settings_save_applied_count"), patchCount)
+                reportSaveResult(true, cleanupFailed and (message .. " " .. L("ai_keychain_cleanup")) or message)
+                pcall(function()
+                    if hs.notify then
+                        hs.notify.new({ title = programName or "LES", informativeText = L("settings_save_notification") }):send()
+                    end
+                end)
+            end
+            credentials.save(hs.host, ref, legacy, patch, migrate, commit, done)
         else
             -- Empty patch: report failure to the GUI, keep dirty=true and the button enabled.
             reportSaveResult(false, L("settings_no_valid_keys"))
@@ -783,7 +765,7 @@ function openSettingsGUI()
     settingsWebview:windowStyle({"titled", "closable", "resizable"})
     settingsWebview:windowTitle(L("settings_title"))
     settingsWebview:allowTextEntry(true)
-    settingsWebview:html(buildSettingsHTML())
+    settingsWebview:html(buildSettingsHTML(snapshot))
     settingsWebview:show()
     settingsWebview:bringToFront()
 end

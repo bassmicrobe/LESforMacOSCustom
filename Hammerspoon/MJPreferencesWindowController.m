@@ -1,4 +1,5 @@
 #import "MJPreferencesWindowController.h"
+#import "LESLocalization.h"
 #import "MJAutoLaunch.h"
 #import "MJLua.h"
 #import "MJDockIcon.h"
@@ -213,8 +214,9 @@ void PreferencesDarkModeSetEnabled(BOOL enabled) {
 
     NSAlert* alert = [[NSAlert alloc] init];
     [alert setAlertStyle:NSAlertStyleWarning];
-    [alert setMessageText:@"How to get back to this window"];
-    [alert setInformativeText:@"When both the dock icon and menu icon are disabled, you can get back to this Preferences window by activating Hammerspoon from Spotlight or by running `open -a Hammerspoon` from Terminal, and then pressing Command + Comma."];
+    alert.messageText = LESLocalized(@"How to reopen Preferences", @"環境設定を開き直すには");
+    alert.informativeText = LESLocalized(@"Open Live Enhancement Suite Custom from Spotlight, then press Command + Comma.",
+                                         @"Spotlight から Live Enhancement Suite Custom を開いて、⌘ + カンマを押します。");
     [alert setShowsSuppressionButton:YES];
 #pragma clang diagnostic push
 #pragma clang diagnostic ignored "-Wdeprecated-declarations"

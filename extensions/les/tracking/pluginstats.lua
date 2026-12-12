@@ -8,9 +8,13 @@
 --
 -- Validated, cached plugin statistics with coalesced usage writes.
 
+local writeAtomic = require("util.atomicfile")
+local guard = require("util.fileguard")
+local recovery = require("util.recovery")
 local pluginStats = {}
 local STATS_FILE = "plugin_stats.json"
 local STATS_CACHE_TTL = 2
+local BUSY_RETRY_SECONDS = 0.2
 local _statsCache, _statsCacheTime, _statsCacheError = nil, -1, nil
 local _pendingUses, _flushScheduled = nil, false
 
@@ -60,7 +64,19 @@ local function readDisk()
     if not raw or raw == "" or not closed then return {}, "statistics file could not be read" end
     local ok, decoded = pcall(hs.json.decode, raw)
     if not ok or type(decoded) ~= "table" then return {}, "statistics JSON is invalid" end
-    return snapshot(decoded)
+    local damaged
+    for key, entry in pairs(decoded) do
+        if type(key) ~= "string" then return {}, "statistics map expected" end
+        if key == "" or type(entry) ~= "table" then
+            damaged = raw
+        else
+            local normalized = copyEntry(entry)
+            for field, value in pairs(normalized) do
+                if entry[field] ~= nil and value ~= entry[field] then damaged = raw end
+            end
+        end
+    end
+    return snapshot(decoded), nil, damaged
 end
 
 local function cached()
@@ -81,29 +97,15 @@ end
 --- Commit cache changes only after the complete file is safely replaced.
 ---@return boolean ok
 ---@return string|nil err
-function pluginStats.save(data)
+function pluginStats.save(data, damaged)
     if type(data) ~= "table" then return false, "statistics must be a table" end
     local updated = snapshot(data)
     local encoded, json = pcall(hs.json.encode, updated, true)
     if not encoded or type(json) ~= "string" then return false, "statistics encoding failed" end
     ShellCreateDirectory(ScriptUserResourcesPath)
     local path = strJoinPaths(ScriptUserResourcesPath, STATS_FILE)
-    local tempPath = path .. ".tmp"
-    local file = io.open(tempPath, "w")
-    if not file then return false, "statistics temporary file could not be opened" end
-    local written = file:write(json)
-    local closed = file:close()
-    if not written or not closed then
-        local removed = os.remove(tempPath)
-        if not removed then print("[pluginstats] unable to remove failed temporary file") end
-        return false, "statistics write failed"
-    end
-    local renamed = os.rename(tempPath, path)
-    if not renamed then
-        local removed = os.remove(tempPath)
-        if not removed then print("[pluginstats] unable to remove uncommitted temporary file") end
-        return false, "statistics replacement failed"
-    end
+    if not recovery.preserve(_ENV, path, damaged) then return false, "statistics recovery copy failed" end
+    if not writeAtomic(path, json, _ENV) then return false, "statistics write failed" end
     _statsCache, _statsCacheTime, _statsCacheError = updated, now(), nil
     return true
 end
@@ -112,14 +114,18 @@ local function validName(name)
     return type(name) == "string" and name ~= ""
 end
 
-local function flushUses()
-    local pending = _pendingUses
-    _pendingUses, _flushScheduled = nil, false
-    local current, readError = cached()
-    if readError then
-        print("[pluginstats] usage not saved: " .. readError)
-        return
-    end
+local function update(operation)
+    if ShellCreateDirectory(ScriptUserResourcesPath) == false then return false, "storage unavailable" end
+    local path = strJoinPaths(ScriptUserResourcesPath, STATS_FILE)
+    return guard(_ENV, path, function()
+        -- Cache is for presentation only; load under the writer lock.
+        local current, readError, damaged = readDisk()
+        if readError then return false, readError end
+        return operation(current, damaged)
+    end)
+end
+
+local function applyUses(current, damaged, pending)
     local updated = snapshot(current)
     while pending do
         local entry = updated[pending.name]
@@ -131,8 +137,24 @@ local function flushUses()
         }
         pending = pending.previous
     end
-    local saved, err = pluginStats.save(updated)
+    return pluginStats.save(updated, damaged)
+end
+
+local function persistUses(pending, retry)
+    local saved, err = update(function(current, damaged)
+        return applyUses(current, damaged, pending)
+    end)
+    if err == "busy" and retry then
+        local scheduled = pcall(hs.timer.doAfter, BUSY_RETRY_SECONDS, function() persistUses(pending, false) end)
+        if scheduled then return end
+    end
     if not saved then print("[pluginstats] usage not saved: " .. tostring(err)) end
+end
+
+local function flushUses()
+    local pending = _pendingUses
+    _pendingUses, _flushScheduled = nil, false
+    persistUses(pending, true)
 end
 
 --- One next-tick write for a burst; enqueue without copying the entire history.
@@ -159,12 +181,9 @@ function pluginStats.getAll()
 end
 
 --- Return the persisted state and, on failure, a separate error.
-function pluginStats.toggleFavorite(pluginName)
-    if not validName(pluginName) then return false, "invalid plugin name" end
-    local current, readError = cached()
+local function toggle(pluginName, current, damaged)
     local entry = current[pluginName]
     local previous = entry and entry.favorited == true or false
-    if readError then return previous, readError end
     local updated = snapshot(current)
     updated[pluginName] = {
         added_at = entry and entry.added_at or math.floor(now()),
@@ -172,9 +191,16 @@ function pluginStats.toggleFavorite(pluginName)
         use_count = entry and entry.use_count or 0,
         favorited = not previous,
     }
-    local saved, err = pluginStats.save(updated)
+    local saved, err = pluginStats.save(updated, damaged)
     if not saved then return previous, err end
     return not previous
+end
+
+function pluginStats.toggleFavorite(pluginName)
+    if not validName(pluginName) then return false, "invalid plugin name" end
+    return update(function(current, damaged)
+        return toggle(pluginName, current, damaged)
+    end)
 end
 
 function pluginStats.isFavorite(pluginName)

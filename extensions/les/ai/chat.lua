@@ -3,6 +3,7 @@
 
 local openai = require("ai.openai")
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
 local utf8text = require("util.utf8text")
 
 local chat = {}
@@ -305,7 +306,9 @@ local function handleSend(text)
         _requestPending = false
         if err or type(reply) ~= "string" or reply == "" then
             local errMsg = err and L("ai_request_failed") or L("ai_empty_response")
-            print("[LES][ai.chat] reply error: " .. tostring(err or "empty response"))
+            if err == "consent_cancelled" then errMsg = L("ai_consent_cancelled") end
+            if err == "credential_failed" then errMsg = L("ai_credential_failed") end
+            print("[LES][ai.chat] no reply")
             _webview:evaluateJavaScript(string.format(
                 "removeTyping(); addMessage('error','%s'); onReply(false,'%s');", jsEscape(errMsg), jsEscape(text)))
         else
@@ -321,6 +324,8 @@ local function handleSend(text)
             _webview:evaluateJavaScript(string.format(
                 "removeTyping(); addMessage('assistant','%s'); onReply();", jsEscape(reply)))
         end
+    end, "chat", function()
+        return _webview == requestWebview and _requestGeneration == requestGeneration
     end)
 end
 
@@ -342,6 +347,7 @@ function chat.toggle()
 
     _uc = hs.webview.usercontent.new("aichat")
     _uc:setCallback(function(msg)
+        if not acceptsMessage(msg, _webview) then return end
         if type(msg) ~= "table" then return end
         local body = msg.body
         -- JS sends JSON.stringify(...); also accept a bridged table for safety

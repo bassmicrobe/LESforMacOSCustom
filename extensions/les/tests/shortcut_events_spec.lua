@@ -6,6 +6,8 @@ local originalHs = rawget(_G, "hs")
 local originalStats = package.loaded["tracking.pluginstats"]
 local savedGlobals
 local globalNames = {
+    "vstshortcuts", "undo", "redo", "macrosPaused",
+    "bookmarkx", "bookmarky", "dynamicreload", "quickreload", "isLiveFocused", "threadsenabled",
     "firstRightClick", "timeRMBTime", "firstDown", "secondDown", "loadPlugin", "bookmarkfunc",
     "spawnPluginMenu", "spawnPianoMenu", "getABSTime", "nanoToSec", "titlebarheight",
     "getLiveHsAppObj", "autoadd", "loadspeed", "resettobrowserbookmark", "cancelPendingPluginLoad",
@@ -19,7 +21,10 @@ local function makeHarness()
     local app = {
         activate = function() return true end,
         isFrontmost = function() return state.front end,
-        mainWindow = function() return { title = function() return state.title or "Session_1  [Session]" end } end,
+        mainWindow = function() return {
+            title = function() return state.title or "Session_1  [Session]" end,
+            frame = function() return {x=-320, y=80, w=320, h=240} end,
+        } end,
     }
     local function timer(callback, predicate)
         local value = { callback = callback, predicate = predicate, active = true }
@@ -31,6 +36,8 @@ local function makeHarness()
         return { callback = callback, start = function(self) return self end, stop = function() end }
     end
     local hsMock = {
+        mouse = {absolutePosition = function() return {x=50,y=10} end},
+        window = {focusedWindow = function() return state.window end},
         timer = {
             doAfter = function(_, callback) return timer(callback) end,
             waitUntil = function(predicate, callback) return timer(callback, predicate) end,
@@ -43,12 +50,18 @@ local function makeHarness()
             keyStroke = function(_, key) state.events[#state.events + 1] = key end,
             keyStrokes = function(value) state.events[#state.events + 1] = value end,
             event = {
-                types = { keyDown = 1, keyUp = 2, leftMouseDown = 3, leftMouseUp = 4, rightMouseDown = 5, rightMouseUp = 6 },
-                properties = { mouseEventClickState = 1 },
+                types = { keyDown = 1, keyUp = 2, leftMouseDown = 3, leftMouseUp = 4,
+                    rightMouseDown = 5, rightMouseUp = 6, otherMouseDown = 7, otherMouseUp = 8 },
+                properties = { mouseEventClickState = 1, mouseEventButtonNumber = 2 },
+                newMouseEvent = function(kind, point)
+                    return { setProperty=function(self) return self end, post=function(_,target)
+                        state.events[#state.events+1] = {kind, point.x, point.y, target == app}
+                    end }
+                end,
             },
         },
         keycodes = { map = { ["0"] = 29, ["1"] = 18, B = 11, M = 46, D = 2, V = 9, S = 1, delete = 51 } },
-        hotkey = { bind = function() return {} end },
+        hotkey = { bind = function() return {} end, new = function(_, _, fn) return {callback=fn} end },
     }
     function state:tick()
         self.now = self.now + 0.05
@@ -74,6 +87,11 @@ local function makeHarness()
     end
     rawset(_G, "hs", hsMock)
     rawset(_G, "getLiveHsAppObj", function() return state.available and app or nil end)
+    state.app = app
+    rawset(_G, "isLiveFocused", function() return state.available and state.front end)
+    rawset(_G, "threadsenabled", true)
+    rawset(_G, "bookmarkx", 12)
+    rawset(_G, "bookmarky", 10)
     package.loaded["tracking.pluginstats"] = { recordUse = function(name) state.uses[#state.uses + 1] = name end }
     rawset(_G, "autoadd", 1)
     rawset(_G, "loadspeed", 0.1)
@@ -93,6 +111,82 @@ describe("shortcut event lifecycle", function()
         for _, name in ipairs(globalNames) do rawset(_G, name, savedGlobals[name]) end
         rawset(_G, "hs", originalHs)
         package.loaded["tracking.pluginstats"] = originalStats
+    end)
+
+    it("restricts bookmark down/up to the original Live process even when focus moves", function()
+        local state = makeHarness()
+        dofile("extensions/les/shortcuts/rightclick.lua")
+        bookmarkfunc()
+        state.front = false
+        state:tick()
+        assert.are.same({{3,-308,112,true},{4,-308,112,true}},state.events)
+    end)
+
+    it("does not click beyond the Live frame or while it is in the background", function()
+        local state = makeHarness()
+        dofile("extensions/les/shortcuts/rightclick.lua")
+        rawset(_G,"bookmarkx",320)
+        bookmarkfunc()
+        rawset(_G,"bookmarkx",12)
+        rawset(_G,"bookmarky",219)
+        bookmarkfunc()
+        rawset(_G,"bookmarky",10)
+        state.front = false
+        bookmarkfunc()
+        state:tick()
+        assert.are.same({},state.events)
+    end)
+
+    it("drops a pending dynamic popup on focus loss and permits a fresh one", function()
+        local state = makeHarness()
+        dofile("extensions/les/shortcuts/rightclick.lua")
+        rawset(_G,"dynamicreload",1)
+        rawset(_G,"quickreload",function() state.events[#state.events+1]="reload"; return true end)
+        rawset(_G,"spawnPluginMenu",function() state.events[#state.events+1]="popup" end)
+        local rightUp = {getType=function() return 6 end, getProperty=function()return 2 end}
+        assert.is_true(firstRightClick.callback(rightUp))
+        state.front = false
+        state:tick()
+        assert.are.same({},state.events)
+        state.front = true
+        assert.is_true(firstRightClick.callback(rightUp))
+        state:tick()
+        assert.are.same({"reload","popup"},state.events)
+    end)
+
+    it("invalidates the first click when macros are stopped between clicks", function()
+        local state = makeHarness()
+        dofile("extensions/les/shortcuts/rightclick.lua")
+        rawset(_G,"dynamicreload",0)
+        rawset(_G,"spawnPluginMenu",function() state.events[#state.events+1]="popup" end)
+        local rightUp = {getType=function() return 6 end, getProperty=function()return 1 end}
+        assert.is_false(firstRightClick.callback(rightUp))
+        cancelPendingPluginLoad()
+        assert.is_false(firstRightClick.callback(rightUp))
+        assert.are.same({},state.events)
+        assert.is_true(firstRightClick.callback(rightUp))
+        assert.are.same({"popup"},state.events)
+    end)
+
+    it("handles Kick 2 clicks only in the focused Live window, without a blocking click helper", function()
+        local state = makeHarness()
+        rawset(_G, "vstshortcuts", 1)
+        rawset(_G, "macrosPaused", false)
+        rawset(_G, "titlebarheight", function()return 22 end)
+        state.window = {
+            frame=function()return {x=0,y=0,w=340,h=300} end,title=function()return "Kick 2/Drums" end,
+            application=function()return state.app end,
+        }
+        dofile("extensions/les/vst/shortcuts.lua")
+        state.front=false
+        undo.callback()
+        assert.are.same({},state.events)
+        state.front=true
+        undo.callback()
+        assert.are.same({{7,100,107,true}},state.events)
+        state.front=false
+        state:tick()
+        assert.are.same({{7,100,107,true},{8,100,107,true}},state.events)
     end)
 
     it("does not type into another application when Live is absent", function()

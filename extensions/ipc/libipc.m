@@ -18,7 +18,7 @@ static LSRefTable refTable = LUA_NOREF;
 
 static int callbackInProgress = 0;
 
-static CFDataRef ipc_callback(__unused CFMessagePortRef local, SInt32 msgid, CFDataRef data, void *info) {
+static CFDataRef ipc_callback(__unused CFMessagePortRef local, SInt32 msgid, CFDataRef data, void *info) CF_RETURNS_RETAINED {
     LuaSkin          *skin   = [LuaSkin sharedWithState:NULL];
     HSIPCMessagePort *port   = (__bridge HSIPCMessagePort *)info ;
     CFDataRef        outdata = NULL ;
@@ -41,11 +41,10 @@ static CFDataRef ipc_callback(__unused CFMessagePortRef local, SInt32 msgid, CFD
         BOOL status = [skin protectedCallAndTraceback:3 nresults:1] ;
 
         luaL_tolstring(L, -1, NULL) ;                   // make sure it's a string
-        [skin logDebug:[NSString stringWithFormat:@"ipc_callback %@ debug: %s", (__bridge NSString *)CFMessagePortGetName(port.messagePort), lua_tostring(L, -1)]] ;
         NSMutableData *result = [[NSMutableData alloc] init] ;
         [result appendData:[skin toNSObjectAtIndex:-1 withOptions:LS_NSLuaStringAsDataOnly]] ;
         if (!status) {
-            [skin logError:[NSString stringWithFormat:@"%s:callback - error during callback for %@: %s", USERDATA_TAG, (__bridge NSString *)CFMessagePortGetName(port.messagePort), lua_tostring(L, -2)]] ;
+            [skin logError:@"hs.ipc callback failed"];
         }
         lua_pop(L, 2) ;                                 // remove the result and the luaL_tostring() version
 

@@ -36,38 +36,27 @@ function isLiveFocused()
   return false
 end
 
+local function majorVersion(value)
+  if type(value) ~= "string" and type(value) ~= "number" then return nil end
+  local digits = tostring(value):match("^(%d+)")
+  if not digits then return nil end
+  return math.tointeger(tonumber(digits))
+end
+
 ---@param str string  Path to the Live application bundle
 ---@return number|nil  Major version number
 function getLiveVersion(str)
-  local infoPlistPath = string.format("%s/Contents/Info.plist", str)
-  if ioIsFilePresent(infoPlistPath) == true then
-    local plistTable = hs.plist.read(infoPlistPath)
-    if plistTable ~= nil then
-      -- CFBundleShortVersionString is the human-readable version (e.g. "12.4.0")
-      -- CFBundleVersion may be a large build number in some Live versions
-      local candidate = plistTable["CFBundleShortVersionString"]
-      if candidate == nil then
-        candidate = plistTable["CFBundleVersion"]
-      end
-      -- Let's be charitable and assume two values got mangled but the third was spared
-      if candidate == nil then
-        candidate = plistTable["CFBundleGetInfoString"]
-      end
-      if candidate ~= nil then
-        -- We only care about the major version
-        return tonumber(candidate:match("^(%d+)"), 10)
-      end
+  if type(str) ~= "string" or str:sub(1, 1) ~= "/" then return nil end
+  local infoPlistPath = str .. "/Contents/Info.plist"
+  if ioIsFilePresent(infoPlistPath) then
+    local plist = hs.plist.read(infoPlistPath)
+    if type(plist) == "table" then
+      local version = majorVersion(plist.CFBundleShortVersionString)
+        or majorVersion(plist.CFBundleVersion) or majorVersion(plist.CFBundleGetInfoString)
+      if version then return version end
     end
   end
-  -- Now either Info.plist is missing, unreadable or all possible version keys have
-  -- been tampered with, either way, now just hope they didn't also mangle the bundle
-  -- name... because at this rate, the user probably has much bigger problems.
-  return tonumber(str
-                  :gsub(".*/", "")
-                  :gsub(".app", "")
-                  :gsub("Ableton Live ", "")
-                  :gsub(" Suite", "")
-                 , 10)
+  return majorVersion(str:match("/Ableton Live (%d+)[^/]*%.app$"))
 end
 
 -- Search for a running, preferably in-focus, instance of Live

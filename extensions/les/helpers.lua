@@ -9,6 +9,7 @@
 require("globals.constants")
 require("globals.filenames")
 require("util.string")
+local writeAtomic = require("util.atomicfile")
 
 -- File operation functions using native Lua I/O and Hammerspoon APIs
 -- instead of shelling out to zsh.
@@ -40,7 +41,12 @@ end
 
 ---@param source string  Source file path
 ---@param destination string  Destination file path (or directory with trailing /)
-function ShellCopy(source, destination)
+---@param private boolean|nil  Restrict the empty output before copying settings
+function ShellCopy(source, destination, private)
+    if private and type(SetSecureFileMode) ~= "function" then
+        print("ShellCopy(): private copy requires a file permission policy")
+        return false
+    end
     -- If destination ends with /, append the source filename
     local dest = destination
     if dest:sub(-1) == PATH_DELIMITER then
@@ -57,24 +63,12 @@ function ShellCopy(source, destination)
     end
     local content, readError = srcFile:read("*a")
     local sourceClosed = srcFile:close()
-    if content == nil or sourceClosed == false then
+    if content == nil or not sourceClosed then
         print("ShellCopy(): failed to read source: " .. source .. ": " .. tostring(readError))
         return false
     end
 
-    local dstFile = io.open(dest, "wb")
-    if dstFile == nil then
-        print("ShellCopy(): failed to open destination: " .. dest)
-        return false
-    end
-    local writeOK, writeError = dstFile:write(content)
-    local destinationClosed = dstFile:close()
-    if writeOK == nil or destinationClosed == false then
-        print("ShellCopy(): failed to write destination: " .. dest .. ": " .. tostring(writeError))
-        return false
-    end
-    print("ShellCopy(): copied " .. source .. " -> " .. dest)
-    return true
+    return writeAtomic(dest, content, _ENV, private and SetSecureFileMode or nil)
 end
 
 -- Recursive copy using hs.fs for directory traversal and pure Lua I/O
@@ -134,18 +128,12 @@ function ShellCreateDirectory(destination)
     end
     local result = mkdirp(destination)
     print("ShellCreateDirectory(): " .. destination .. " -> " .. tostring(result))
+    return result
 end
 
 -- Overwrite file contents using Lua I/O
 function ShellOverwriteFile(contents, destination)
-    local f = io.open(destination, "w")
-    if f == nil then
-        print("ShellOverwriteFile(): failed to open: " .. destination)
-        return
-    end
-    f:write(tostring(contents))
-    f:close()
-    print("ShellOverwriteFile(): wrote to " .. destination)
+    return writeAtomic(destination, tostring(contents), _ENV)
 end
 
 -- Append to file using Lua I/O
@@ -162,13 +150,7 @@ end
 
 -- Create empty file using Lua I/O
 function ShellCreateEmptyFile(destination)
-    local f = io.open(destination, "w")
-    if f == nil then
-        print("ShellCreateEmptyFile(): failed to create: " .. destination)
-        return
-    end
-    f:close()
-    print("ShellCreateEmptyFile(): created " .. destination)
+    return writeAtomic(destination, "", _ENV)
 end
 
 -- Recursively delete a directory tree using pure hs.fs + os.remove (no shell).
@@ -227,21 +209,24 @@ function ShellNSOpen(filename, application)
     os.execute("open " .. strQuote(filename) .. " -a " .. strQuote(application))
 end
 
--- Restrict a sensitive file to owner-only read/write (chmod 600).
--- Used for files that may contain secrets such as the OpenAI API key.
--- Lua 5.4 has no octal literal, so the literal string "600" is passed to chmod.
----@param path string  Absolute path to the file to secure
-function SetSecureFileMode(path)
-    local ok = os.execute("chmod 600 " .. strQuote(path))
-    return ok == true
+-- Do not chmod through a link. Loading valid settings should not synchronously
+-- spawn a process for the directory, preferences and every retained backup.
+local function restrictMode(path, kind, permissions, mode)
+    if hs and hs.fs and hs.fs.symlinkAttributes then
+        local attrs = hs.fs.symlinkAttributes(path)
+        if not attrs or attrs.mode ~= kind then return false end
+        if kind == "file" and (attrs.nlink or 1) ~= 1 then return false end
+        if attrs.permissions == permissions then return true end
+    end
+    return os.execute("/bin/chmod " .. mode .. " " .. strQuote(path)) == true
 end
 
--- Restrict a sensitive directory to owner-only access (chmod 700).
--- Lua 5.4 has no octal literal, so the literal string "700" is passed to chmod.
----@param path string  Absolute path to the directory to secure
+function SetSecureFileMode(path)
+    return restrictMode(path, "file", "rw-------", "600")
+end
+
 function SetSecureDirMode(path)
-    local ok = os.execute("chmod 700 " .. strQuote(path))
-    return ok == true
+    return restrictMode(path, "directory", "rwx------", "700")
 end
 
 -- Uses AppleScript to sleep for %duration% seconds

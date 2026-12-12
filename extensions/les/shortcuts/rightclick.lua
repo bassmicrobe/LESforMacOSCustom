@@ -44,6 +44,12 @@ end
 timeRMBTime, firstDown, secondDown = nil, false, true
 -- Control + 左クリック用（clickState が届かないトラックパッド向け）
 local ctrlTapTime, ctrlFirstPhase = nil, false
+local loadGeneration = 0
+
+local function resetSecondaryClicks()
+    timeRMBTime, firstDown, secondDown = nil, false, true
+    ctrlTapTime, ctrlFirstPhase = nil, false
+end
 
 -- Double-right is slower than double-left for many users; never go below system interval
 local timeFrame = math.max(hs.eventtap.doubleClickInterval(), 0.85)
@@ -56,15 +62,19 @@ local leftMouseUpType = hs.eventtap.event.types.leftMouseUp
 --- Open plugin or piano menu after a confirmed double secondary click.
 ---@param usePiano boolean
 local function spawnMenuAfterDoubleSecondary(usePiano)
+    local generation = loadGeneration
+    local function stillActive()
+        return generation == loadGeneration and threadsenabled and isLiveFocused()
+    end
     local function spawnMenu()
+        if not stillActive() then return end
         if usePiano then spawnPianoMenu() else spawnPluginMenu() end
     end
     if _G.dynamicreload == 1 then
         -- quickreload() does file I/O + full menu rebuild; defer to next run-loop
         -- tick so the click handler returns immediately and avoids a UI freeze.
         hs.timer.doAfter(0, function()
-            quickreload()
-            spawnMenu()
+            if stillActive() and quickreload() ~= false then spawnMenu() end
         end)
     else
         spawnMenu()
@@ -109,6 +119,10 @@ firstRightClick = hs.eventtap.new({
         end
 
         if event:getType() == rightMouseUpType then
+            if not threadsenabled or not isLiveFocused() then
+                resetSecondaryClicks()
+                return false
+            end
             -- Prefer system click count (double / triple right-click) when available — more reliable than timing alone.
             local clickState = event:getProperty(clickStateProp)
             if type(clickState) == "number" and clickState >= 2 then
@@ -144,56 +158,41 @@ function titlebarheight()
     return rect.h + 4
 end
 
-function bookmarkfunc() -- this allows you to use the bookmark click stuff.
-    -- Runs from a bare hs.timer.doAfter callback (NOT inside macros.lua's pcall),
-    -- so guard both derefs: Live can quit / lose its main window during the delay.
+function bookmarkfunc()
+    if not isLiveFocused() then return end
     local app = getLiveHsAppObj()
-    local mainwin = app and app:mainWindow()
-    if not mainwin then return end
-    local point = {}
-    local dimensions = mainwin:frame()
-    local bookmark = {}
-    bookmark["x"] = _G.bookmarkx + dimensions.x
-    bookmark["y"] = _G.bookmarky + dimensions.y + titlebarheight()
-    point = hs.mouse.absolutePosition()
-    point["__luaSkinType"] = nil
-    hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseDown"], bookmark):setProperty(hs.eventtap.event
-                                                                                                        .properties
-                                                                                                        .mouseEventClickState,
-        1):post()
-    local delay = _G.loadspeed <= 0.5 and 0.1 or 0.3
-    hs.timer.doAfter(delay, function()
-        hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseUp"], bookmark):setProperty(hs.eventtap.event
-                                                                                                          .properties
-                                                                                                          .mouseEventClickState,
-            1):post()
-        hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseUp"], point):post()
+    if not app or not app:isFrontmost() then return end
+    local mainwin = app:mainWindow()
+    local frame = mainwin and mainwin:frame()
+    if not frame then return end
+    local x, y = _G.bookmarkx, _G.bookmarky + titlebarheight()
+    if x < 0 or x >= frame.w or y < 0 or y >= frame.h then return end
+
+    local bookmark = {x = x + frame.x, y = y + frame.y}
+    local event = hs.eventtap.event
+    local function send(kind)
+        event.newMouseEvent(kind, bookmark):setProperty(event.properties.mouseEventClickState, 1):post(app)
+    end
+    send(event.types.leftMouseDown)
+    -- Complete this pair on the same application, never on the new frontmost one.
+    hs.timer.doAfter(_G.loadspeed <= 0.5 and 0.1 or 0.3, function()
+        send(event.types.leftMouseUp)
     end)
 end
 
 local pluginStats = require("tracking.pluginstats")
-local loadGeneration = 0
 local pendingLoadTimer
 
 function cancelPendingPluginLoad()
     loadGeneration = loadGeneration + 1
+    resetSecondaryClicks()
     if pendingLoadTimer then pendingLoadTimer:stop() end
     pendingLoadTimer = nil
 end
 
+local retention = require("util.retention")
 local function rcLog(msg)
-    -- Only log when debug mode is enabled. Previously this appended to debug.log
-    -- on every plugin load with no gate or rotation, growing the file unbounded.
-    if _G.enabledebug ~= 1 then return end
-    local path = ScriptUserPath .. "/debug.log"
-    local pre = io.open(path, "r")
-    local existed = pre ~= nil
-    if pre then pre:close() end
-    local f = io.open(path, "a")
-    if not f then return end
-    f:write(os.date("[%H:%M:%S][rightclick] ") .. tostring(msg) .. "\n")
-    f:close()
-    if not existed and type(SetSecureFileMode) == "function" then SetSecureFileMode(path) end
+    return retention.debug(_ENV, "rightclick", msg)
 end
 -- the plugin names need to have any newline characters removed
 function loadPlugin(plugin)
@@ -203,7 +202,7 @@ function loadPlugin(plugin)
     pluginCleaned = pluginCleaned:gsub('^"(.*)"$', '%1')
     if pluginCleaned == "" or pluginCleaned:find("[%c]") then return false end
     local liveApp = getLiveHsAppObj and getLiveHsAppObj()
-    rcLog("loadPlugin called: plugin=" .. tostring(pluginCleaned) .. " liveApp=" .. tostring(liveApp ~= nil))
+    rcLog("loadPlugin: liveApp=" .. tostring(liveApp ~= nil))
     if not liveApp then return false end
     local requestGeneration = loadGeneration
     local loadSpeed = math.max(tonumber(_G.loadspeed) or 0.3, 0.1)
@@ -238,7 +237,7 @@ function loadPlugin(plugin)
     end
 
     local function doTypeAndAdd()
-        rcLog("typing: plugin=" .. pluginCleaned .. " tempautoadd=" .. tostring(tempautoadd))
+        rcLog("typing: tempautoadd=" .. tostring(tempautoadd))
         hs.eventtap.keyStrokes(pluginCleaned, liveApp)
         pluginStats.recordUse(pluginCleaned)
 

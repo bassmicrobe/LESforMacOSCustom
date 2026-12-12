@@ -5,8 +5,12 @@
 
 local tracknotes = {}
 local storageKey = require("util.storagekey")
+local identity = require("tracking.projectidentity")
+local recovery = require("util.recovery")
 local noteId = require("util.noteid")
+local writeAtomic = require("util.atomicfile")
 local windowframe = require("util.windowframe")
+local acceptsMessage = require("util.webviewmessage")
 local utf8text = require("util.utf8text")
 local notecontext = require("util.notecontext")
 
@@ -30,7 +34,7 @@ local function notesDir()
 end
 
 local function notesFilePath(projectName)
-    return strJoinPaths(notesDir(), storageKey.forProject(projectName) .. ".json")
+    return strJoinPaths(notesDir(), identity.key(projectName, storageKey) .. ".json")
 end
 
 local function legacyNotesFilePath(projectName)
@@ -40,20 +44,11 @@ local function legacyNotesFilePath(projectName)
     return strJoinPaths(notesDir(), legacyName .. ".json")
 end
 
-local function openNotesFile(projectName)
-    local file, _, code = io.open(notesFilePath(projectName), "r")
-    if file then return file end
-    if code ~= 2 then return nil, "track notes file is unreadable" end
-    local legacy, _, legacyCode = io.open(legacyNotesFilePath(projectName), "r")
-    if not legacy and legacyCode ~= 2 then return nil, "legacy track notes file is unreadable" end
-    return legacy
-end
-
 --- Load all track notes for a project.
 ---@param projectName string
 ---@return table  {trackName = [{ts, body}]}
 function tracknotes.loadAll(projectName)
-    local f, openError = openNotesFile(projectName)
+    local f, openError, path = identity.open(_ENV, projectName, notesFilePath, legacyNotesFilePath)
     if not f then return {}, openError end
     local raw = f:read("*a")
     local closed = f:close()
@@ -61,11 +56,14 @@ function tracknotes.loadAll(projectName)
     local ok, data = pcall(hs.json.decode, raw)
     if not ok or type(data) ~= "table" then return {}, "track notes JSON is invalid" end
 
-    local cleaned = {}
+    local cleaned, damaged = {}, false
     for trackName, notes in pairs(data) do
-        if type(trackName) == "string" and trackName ~= "" and type(notes) == "table" then
+        if type(trackName) ~= "string" then return {}, "track notes map expected" end
+        if trackName ~= "" and type(notes) == "table" then
             local cleanNotes = {}
+            for k in pairs(notes) do if type(k) ~= "number" then damaged = true end end
             for index, note in ipairs(notes) do
+                if type(note) ~= "table" or not noteId.timestamp(note.ts) or type(note.body) ~= "string" then damaged = true end
                 if type(note) == "table" then
                     local timestamp = noteId.timestamp(note.ts)
                     if timestamp then
@@ -78,9 +76,11 @@ function tracknotes.loadAll(projectName)
                 end
             end
             cleaned[trackName] = cleanNotes
+        else
+            damaged = true
         end
     end
-    return cleaned
+    return cleaned, nil, damaged and path == notesFilePath(projectName) and raw or nil
 end
 
 --- Save all track notes for a project.
@@ -88,32 +88,15 @@ end
 ---@param data table
 ---@return boolean ok
 ---@return string|nil err
-function tracknotes.saveAll(projectName, data)
+function tracknotes.saveAll(projectName, data, damaged)
     if type(data) ~= "table" then return false, "track notes data must be a table" end
     ShellCreateDirectory(notesDir())
     local path = notesFilePath(projectName)
     local ok, json = pcall(hs.json.encode, data, true)
     if not ok or type(json) ~= "string" then return false, "track notes JSON encoding failed" end
 
-    local tempPath = path .. ".tmp"
-    local f, openError = io.open(tempPath, "w")
-    if not f then return false, tostring(openError) end
-    local written, writeError = f:write(json)
-    if not written then
-        f:close()
-        os.remove(tempPath)
-        return false, tostring(writeError)
-    end
-    local closed, closeError = f:close()
-    if not closed then
-        os.remove(tempPath)
-        return false, tostring(closeError)
-    end
-    local renamed, renameError = os.rename(tempPath, path)
-    if not renamed then
-        os.remove(tempPath)
-        return false, tostring(renameError)
-    end
+    if not recovery.preserve(_ENV, path, damaged) then return false, "recovery copy failed" end
+    if not writeAtomic(path, json, _ENV) then return false, "track notes write failed" end
     return true
 end
 
@@ -121,7 +104,7 @@ end
 ---@param projectName string
 ---@param trackName string
 ---@param text string
-function tracknotes.addNote(projectName, trackName, text)
+local function addNote(projectName, trackName, text)
     if type(trackName) ~= "string" or trackName == ""
         or not utf8text.isWithinLimit(trackName, MAX_TRACK_NAME_LENGTH) then
         return false
@@ -130,7 +113,7 @@ function tracknotes.addNote(projectName, trackName, text)
         or not utf8text.isWithinLimit(text, MAX_NOTE_LENGTH) then
         return false
     end
-    local all, readError = tracknotes.loadAll(projectName)
+    local all, readError, damaged = tracknotes.loadAll(projectName)
     if readError then return false, readError end
     local currentNotes = type(all[trackName]) == "table" and all[trackName] or {}
     local updatedNotes = {}
@@ -143,7 +126,11 @@ function tracknotes.addNote(projectName, trackName, text)
     local updatedAll = {}
     for name, notes in pairs(all) do updatedAll[name] = notes end
     updatedAll[trackName] = updatedNotes
-    return tracknotes.saveAll(projectName, updatedAll)
+    return tracknotes.saveAll(projectName, updatedAll, damaged)
+end
+
+function tracknotes.addNote(projectName, trackName, text)
+    return recovery.edit(_ENV, notesFilePath, notesDir, projectName, addNote, trackName, text)
 end
 
 --- Delete a note by persistent id from a specific track. Numeric timestamps
@@ -151,10 +138,10 @@ end
 ---@param projectName string
 ---@param trackName string
 ---@param identifier string|number
-function tracknotes.deleteNote(projectName, trackName, identifier)
+local function deleteNote(projectName, trackName, identifier)
     if type(trackName) ~= "string" then return false end
     if type(identifier) ~= "string" and type(identifier) ~= "number" then return false end
-    local all, readError = tracknotes.loadAll(projectName)
+    local all, readError, damaged = tracknotes.loadAll(projectName)
     if readError then return false, readError end
     if type(all[trackName]) ~= "table" then return false end
     local kept = {}
@@ -172,7 +159,11 @@ function tracknotes.deleteNote(projectName, trackName, identifier)
     local updatedAll = {}
     for name, notes in pairs(all) do updatedAll[name] = notes end
     updatedAll[trackName] = kept
-    return tracknotes.saveAll(projectName, updatedAll)
+    return tracknotes.saveAll(projectName, updatedAll, damaged)
+end
+
+function tracknotes.deleteNote(projectName, trackName, identifier)
+    return recovery.edit(_ENV, notesFilePath, notesDir, projectName, deleteNote, trackName, identifier)
 end
 
 -- ── Track name detection ──────────────────────────────────────────────
@@ -265,6 +256,7 @@ end
 -- ── HTML ──────────────────────────────────────────────────────────────
 
 local function buildHTML(projectName, trackName, all)
+    if type(projectName) == "table" then projectName = identity.name(projectName) end
     local displayProject = (projectName == "unsaved_project")
         and L("notes_unsaved_project") or (projectName or "")
     displayProject = escAttr(displayProject)
@@ -486,7 +478,7 @@ end
 
 --- Open (or focus) the track notes panel.
 function openTrackNotes()
-    local project = _G.trackname or "unsaved_project"
+    local project = identity.current(_ENV)
     if _webview then notecontext.cancel(_webview) end
     local all, readError = tracknotes.loadAll(project)
     if readError then
@@ -515,6 +507,7 @@ function openTrackNotes()
 
     _uc = hs.webview.usercontent.new("lesTrackNotes")
     _uc:setCallback(function(msg)
+        if not acceptsMessage(msg, _webview) then return end
         if type(msg) ~= "table" then return end
         local body = msg.body
         if type(body) == "string" then

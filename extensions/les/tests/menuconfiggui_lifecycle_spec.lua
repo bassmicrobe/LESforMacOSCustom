@@ -5,16 +5,24 @@ local FIXTURE_DIR = "/tmp/les_menuconfiggui_lifecycle_tests"
 local FIXTURE_PATH = FIXTURE_DIR .. "/menuconfig.ini"
 package.path = package.path .. ";extensions/les/?.lua"
 
-local function writeFixture()
+local function writeFixture(content)
     assert(os.execute("mkdir -p " .. FIXTURE_DIR))
     local file = assert(io.open(FIXTURE_PATH, "w"))
-    assert(file:write('/Effects\nDelay\n"Delay"\n\nEnd\n'))
+    assert(file:write(content or '/Effects\nDelay\n"Delay"\n\nEnd\n'))
     assert(file:close())
+end
+
+local function readFixture()
+    local file = assert(io.open(FIXTURE_PATH, "r"))
+    local content = assert(file:read("*a"))
+    assert(file:close())
+    return content
 end
 
 local function createHarness(options)
     options = options or {}
-    writeFixture()
+    writeFixture(options.content)
+    local alerts = {}
 
     local scheduled = {}
     local webviews = {}
@@ -124,10 +132,11 @@ local function createHarness(options)
         hs = hsMock,
         ScriptUserPath = FIXTURE_DIR,
         programName = "LES Test",
-        HSMakeAlert = function() end,
+        HSMakeAlert = function(_, message) alerts[#alerts + 1] = message end,
         ShellCopy = function() return not options.backupFails end,
         ioIsFilePresent = function() return options.backupFails == true or options.backupExists == true end,
         io = {open = function(path, mode)
+            if path == FIXTURE_PATH and mode == "r" and options.unreadable then return nil, "permission denied", 13 end
             if options.writeFails and path == FIXTURE_PATH .. ".tmp" and mode == "w" then
                 local file = assert(io.open(path, mode))
                 return {write = function() return nil, "disk full" end, close = function() return file:close() end}
@@ -173,11 +182,15 @@ local function createHarness(options)
 
     return {
         environment = environment,
+        alerts = alerts,
         scheduled = scheduled,
         webviews = webviews,
         scans = scanCallbacks,
         iterated = function() return iterated end,
-        callback = function() return userContentCallbacks[#userContentCallbacks] end,
+        callback = function()
+            local callback, view = userContentCallbacks[#userContentCallbacks], webviews[#webviews]
+            return function(msg) callback({body = msg.body, webView = view, frameInfo = {mainFrame = true, securityOrigin = {protocol = "", host = ""}}}) end
+        end,
         liveBuildCalls = function() return liveBuildCalls end,
         liveRefreshCalls = function() return liveRefreshCalls end,
     }
@@ -195,6 +208,218 @@ local function readSource()
 end
 
 describe("menu configuration editor lifecycle", function()
+    local function editFixture(source)
+        local message = {action = "save"}
+        local harness = createHarness({message = message, content = source})
+        harness.environment.openMenuConfigGUI()
+        local view = assert(harness.webviews[1])
+        local literal = assert(view.htmlValue:match("var state=JSON.parse%('(.-)'%);"))
+        message.data = assert(require("dkjson").decode((literal:gsub("\\\\", "\\"))))
+        return message, function()
+            harness.callback()({body = "save"})
+            return lastScript(view)
+        end, harness
+    end
+
+    local tree = '/Mix\nA\n"A"\n--\n; parked here\n//Tools\nB\n"B"\n..\nC\n"C"\n/nocategory\n—\nRoot\n"R"\nReadme\nEnd\n'
+
+    it("retains folders, separators, comments, root rows and actions through edits and repeated saves by default", function()
+        local msg, save = editFixture(tree)
+        local cats = msg.data.categories
+        local parent, child = cats[#cats-1], cats[#cats]
+        child.name = "Dynamics"
+        child.plugins[1].query = "comp vst"
+        assert.matches("saveResult(true", save(), 1, true)
+        local first = readFixture()
+        local compact = first:gsub("\n+", "\n")
+        assert.matches('/Mix\nA\n"A"\n--\n; parked here\n//Dynamics\nB\n"comp vst"\n..\nC\n"C"', compact, 1, true)
+        assert.matches('/nocategory\n—\nRoot\n"R"\nReadme\nEnd', compact, 1, true)
+        parent.name = "Other"
+        assert.matches("saveResult(true", save(), 1, true)
+        assert.matches('/Other\nA\n"A"\n--\n; parked here\n//Dynamics', readFixture():gsub("\n+", "\n"), 1, true)
+    end)
+
+    it("keeps same-named subfolders distinct across branches and moves a complete branch", function()
+        local msg, save = editFixture('/A\n//FX\nOne\n"1"\n..\n/B\n//FX\nTwo\n"2"\n..\nEnd\n')
+        local cats = msg.data.categories
+        msg.data.categories = {cats[#cats-1], cats[#cats], cats[#cats-3], cats[#cats-2]}
+        assert.matches("saveResult(true", save(), 1, true)
+        local compact = readFixture():gsub("\n+", "\n")
+        assert.matches('/B\n//FX\nTwo\n"2"\n..\n/A\n//FX\nOne\n"1"', compact, 1, true)
+    end)
+
+    it("does not pull remaining rows across dividers when an earlier row moves out", function()
+        local msg, save = editFixture('/Parent\nA\n"A"\n--\nB\n"B"\n//Tools\nC\n"C"\n..\nD\n"D"\nEnd')
+        local parent = msg.data.categories[1]
+        msg.data.nocategory = {table.remove(parent.plugins, 1)}
+        assert.matches("saveResult(true", save(), 1, true)
+        local compact = readFixture():gsub("\n+", "\n")
+        assert.matches('/Parent\n--\nB\n"B"\n//Tools\nC\n"C"\n..\nD\n"D"', compact, 1, true)
+        assert.matches('/nocategory\nA\n"A"', compact, 1, true)
+    end)
+
+    it("refuses losing a branch or merging duplicate names even in flatten mode", function()
+        local msg, save = editFixture('/A\n//FX\nOne\n"1"\n..\n/B\n//FX\nTwo\n"2"\n..\nEnd\n')
+        local original = readFixture()
+        msg.layout = "flatten"
+        assert.matches("saveResult(false", save(), 1, true)
+        assert.equal(original, readFixture())
+        table.remove(msg.data.categories)
+        assert.matches("saveResult(false", save(), 1, true)
+        assert.equal(original, readFixture())
+    end)
+
+    it("requires an explicit flatten choice and refuses invalid modes and lost folder identities", function()
+        local msg, save, h = editFixture(tree)
+        msg.layout = "other"
+        assert.matches("saveResult(false", save(), 1, true)
+        assert.equal(tree, readFixture())
+        msg.layout = "preserve"
+        local cats = msg.data.categories
+        local removed = table.remove(cats)
+        assert.matches("saveResult(false", save(), 1, true)
+        assert.equal(tree, readFixture())
+        assert.equal(0, h.liveBuildCalls())
+        cats[#cats+1] = removed
+        msg.layout = "flatten"
+        assert.matches("saveResult(true", save(), 1, true)
+        assert.is_nil(readFixture():find("//Tools", 1, true))
+        assert.is_nil(readFixture():find("\n--", 1, true))
+        assert.matches('/Tools\nB\n"B"', readFixture(), 1, true)
+    end)
+
+    it("does not create a backup or write if the scanner holds the menu lock", function()
+        local h = createHarness()
+        local original = readFixture()
+        local copies = 0
+        h.environment.hs.fs.lock = function() return nil, "busy" end
+        h.environment.ShellCopy = function() copies = copies + 1; return true end
+        h.environment.openMenuConfigGUI()
+        h.callback()({body="save"})
+        assert.equal(original, readFixture())
+        assert.equal(0, copies)
+        assert.equal(0, h.liveBuildCalls())
+    end)
+
+    it("does not overwrite the original backup on two saves in the same second", function()
+        local harness = createHarness()
+        local env = harness.environment
+        local copies = {}
+        env.ShellCopy = function(_,destination)
+            copies[destination] = readFixture()
+            return true
+        end
+        env.hs.fs.symlinkAttributes = function(path)
+            if copies[path] then return {mode="file"} end
+        end
+        local original = readFixture()
+        env.openMenuConfigGUI()
+        harness.callback()({body="save"})
+        local first = readFixture()
+        assert.are_not.equal(first,original)
+        harness.callback()({body="save"})
+        local saved = {}
+        for _,body in pairs(copies) do saved[body] = true end
+        assert.is_true(saved[original])
+        assert.is_true(saved[first])
+        assert.are.equal(2,harness.liveBuildCalls())
+    end)
+
+    it("keeps plugins appended to an existing category by a later scan", function()
+        local message = {action = "save"}
+        local harness = createHarness({message = message, content =
+            '/Utility\nA\n"A"\n; added in scan\n/Utility\nB\n"B"\nEnd\n'})
+        harness.environment.openMenuConfigGUI()
+        local view = assert(harness.webviews[1])
+        local literal = assert(view.htmlValue:match("var state=JSON.parse%('(.-)'%);"))
+        message.data = assert(require("dkjson").decode((literal:gsub("\\\\", "\\"))))
+        harness.callback()({body = "save"})
+        assert.is_truthy(lastScript(view):find("saveResult(true", 1, true))
+        local saved = readFixture()
+        assert.matches('\nA\n"A"', saved)
+        assert.matches('\nB\n"B"', saved)
+        assert.are.equal(1, select(2, saved:gsub("/Utility\n", "")))
+    end)
+
+    it("keeps the shipped Readme action when editing the default menu", function()
+        local f = assert(io.open("extensions/les/assets/menuconfig.ini"))
+        local message = {action = "save"}
+        local harness = createHarness({message = message, content = assert(f:read("*a"))})
+        assert(f:close())
+        harness.environment.openMenuConfigGUI()
+        local view = assert(harness.webviews[1])
+        local literal = assert(view.htmlValue:match("var state=JSON.parse%('(.-)'%);"))
+        message.data = assert(require("dkjson").decode((literal:gsub("\\\\", "\\"))))
+        harness.callback()({body = "save"})
+        assert.is_truthy(lastScript(view):find("saveResult(true", 1, true))
+        assert.matches("\nReadme\n", readFixture())
+    end)
+
+    it("shows the bundled unquoted pairs and preserves search modifiers on a save and reopen", function()
+        local message = {action = "save"}
+        local harness = createHarness({message = message, content =
+            '/制作 🎧\r\nテスト音源\r\nテスト音源 vst\r\nリバーブ\r\n"Reverb"\r\nPitch\r\n"Pitch" midi\r\nEnd ; footer\r\n'})
+        local function openAndRead()
+            harness.environment.openMenuConfigGUI()
+            local view = harness.webviews[#harness.webviews]
+            local literal = assert(view.htmlValue:match("var state=JSON.parse%('(.-)'%);"))
+            return (require("dkjson").decode((literal:gsub("\\\\", "\\"))))
+        end
+        local initial = openAndRead()
+        local category = initial.categories[#initial.categories]
+        assert.are.same({
+            {name = "テスト音源", query = "テスト音源 vst"},
+            {name = "リバーブ", query = "Reverb"},
+            {name = "Pitch", query = '"Pitch" midi'},
+        }, category.plugins)
+        message.data = initial
+        harness.callback()({body = "save"})
+        assert.is_truthy(lastScript(harness.webviews[1]):find("saveResult(true", 1, true))
+        harness.webviews[1].closeCallback("closing")
+        local reopened = openAndRead()
+        assert.are.same(category, reopened.categories[#reopened.categories])
+    end)
+
+    it("does not offer a blank editor for an unreadable file", function()
+        local harness = createHarness({unreadable = true})
+        local original = readFixture()
+        harness.environment.openMenuConfigGUI()
+        assert.are.equal(0, #harness.webviews)
+        assert.are.equal(1, #harness.alerts)
+        assert.are.equal(original, readFixture())
+    end)
+
+    it("rejects replacing a newer file while allowing consecutive saves to its own version", function()
+        local harness = createHarness()
+        harness.environment.openMenuConfigGUI()
+        local save = harness.callback()
+        save({body = "save"})
+        save({body = "save"})
+        assert.are.equal(2, harness.liveBuildCalls())
+        local newer = '/外部\nExample\n"Example"\nEnd\n'
+        writeFixture(newer)
+        save({body = "save"})
+        assert.are.equal(newer, readFixture())
+        assert.are.equal(2, harness.liveBuildCalls())
+        assert.is_truthy(lastScript(harness.webviews[1]):find("変更", 1, true))
+        assert.is_false(harness.webviews[1].deleted)
+    end)
+
+    it("ignores save and cancel messages from the previous window", function()
+        local message = {action = "save", data = {categories = {}, nocategory = {}}}
+        local harness = createHarness({message = message})
+        harness.environment.openMenuConfigGUI()
+        local previous = harness.callback()
+        local original = readFixture()
+        harness.webviews[1].closeCallback("closing")
+        harness.environment.openMenuConfigGUI()
+        previous({body = "save"})
+        message.action = "cancel"
+        previous({body = "cancel"})
+        assert.are.equal(original, readFixture())
+        assert.are.equal(0, harness.liveBuildCalls())
+        assert.is_false(harness.webviews[2].deleted)
+    end)
     it("shows the editor before scanning and updates only the plugin picker", function()
         local harness = createHarness()
         harness.environment.openMenuConfigGUI()
@@ -345,6 +570,20 @@ describe("menu configuration editor lifecycle", function()
         assert.is_truthy(lastScript(webview):find("ライブメニューへの反映に失敗", 1, true))
         assert.is_false(webview.deleted)
     end)
+
+    for _, step in ipairs({"buildPluginMenu", "rebuildRcMenu"}) do
+        it("reports saved but not applied when " .. step .. " returns false without throwing", function()
+            local harness = createHarness({content = '/Previous\nOther\n"Other"\nEnd\n'})
+            harness.environment[step] = function() return false end
+            harness.environment.openMenuConfigGUI()
+            harness.callback()({body = "save"})
+            local view = harness.webviews[1]
+            assert.matches("Delay", readFixture(), 1, true)
+            assert.matches("ライブメニューへの反映に失敗", lastScript(view), 1, true)
+            assert.is_false(view.deleted)
+            assert.are.equal(0, harness.liveRefreshCalls())
+        end)
+    end
 
     it("focuses the existing editor instead of deleting dirty state on a repeated open", function()
         local harness = createHarness()

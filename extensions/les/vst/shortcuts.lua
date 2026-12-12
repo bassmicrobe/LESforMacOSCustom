@@ -10,45 +10,27 @@
 --  VST shortcuts as hs.hotkey  --
 ----------------------------------
 
--- hs.hotkey shortcuts replace the user's original input; so I use a combination of hs.application.watcher and hs.timer to enable them only when nescesary.
-
-if vstshortcuts == 1 then
-    undo = hs.hotkey.bind({"cmd"}, "z", function() -- kick 2 undo
-        local w = hs.window.focusedWindow()
-        if not w then return end -- focus can fall to the desktop (nil) right after a VST window closes
-        local windowname = w:title() or ""
-        if string.lower(string.gsub(windowname, "(.*)/.*$", "%1")) == "kick 2" then
-            local windowframe = w:frame()
-            local prepoint = hs.mouse.absolutePosition()
-            local postpoint = {}
-            postpoint["x"] = windowframe.x + (windowframe.w / 3.40)
-            postpoint["y"] = windowframe.y + titlebarheight() + 85
-
-            hs.eventtap.middleClick(postpoint, 12000) -- for some reason middle click works but not left click
-            -- Non-blocking: this hotkey callback runs on the main thread, so the
-            -- old hs.timer.usleep(12000) froze the run loop for 12ms per undo.
-            hs.timer.doAfter(0.012, function()
-                hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseUp"], prepoint):post()
-            end)
-        end
-    end)
-
-    redo = hs.hotkey.bind({"cmd", "shift"}, "z", function() -- kick 2 redo
-        local w = hs.window.focusedWindow()
-        if not w then return end -- focus can fall to the desktop (nil) right after a VST window closes
-        local windowname = w:title() or ""
-        if string.lower(string.gsub(windowname, "(.*)/.*$", "%1")) == "kick 2" then
-            local windowframe = w:frame()
-            local prepoint = hs.mouse.absolutePosition()
-            local postpoint = {}
-            postpoint["x"] = windowframe.x + (windowframe.w / 3.19)
-            postpoint["y"] = windowframe.y + titlebarheight() + 85
-
-            hs.eventtap.middleClick(postpoint, 12000) -- for some reason middle click works but not left click
-            -- Non-blocking: see undo() above.
-            hs.timer.doAfter(0.012, function()
-                hs.eventtap.event.newMouseEvent(hs.eventtap.event.types["leftMouseUp"], prepoint):post()
-            end)
-        end
-    end)
+-- Define the shortcuts once, even if the user started with VST support off.
+-- Registration is owned by the focused-window check in tracking/timer.lua.
+local function clickKickButton(divisor)
+    if vstshortcuts ~= 1 or not threadsenabled or not isLiveFocused() then return end
+    local window = hs.window.focusedWindow()
+    local title = window and window:title()
+    if not title or (title:match("^([^/]+)") or ""):lower() ~= "kick 2" then return end
+    local app = window:application()
+    if not app or not app:isFrontmost() then return end
+    local frame = window:frame()
+    local y = titlebarheight() + 85
+    if not frame or frame.w <= 0 or y >= frame.h then return end
+    local point = {x = frame.x + frame.w / divisor, y = frame.y + y}
+    local event = hs.eventtap.event
+    local function send(kind)
+        event.newMouseEvent(kind, point):setProperty(event.properties.mouseEventButtonNumber, 2):post(app)
+    end
+    -- Keep the 12ms interval without hs.eventtap.middleClick's main-thread sleep.
+    send(event.types.otherMouseDown)
+    hs.timer.doAfter(0.012, function() send(event.types.otherMouseUp) end)
 end
+
+undo = hs.hotkey.new({"cmd"}, "z", function() clickKickButton(3.40) end)
+redo = hs.hotkey.new({"cmd", "shift"}, "z", function() clickKickButton(3.19) end)

@@ -15,7 +15,7 @@ permissions:
 jobs:
   build:
     name: Sign, notarize, and publish
-    runs-on: macos-14
+    runs-on: macos-15
     environment: release
     env:
       APP_PATH: Live Enhancement Suite Custom.app
@@ -33,7 +33,7 @@ jobs:
       - name: Select Xcode
         uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
-          xcode-version: '15.4'
+          xcode-version: '16.4'
 
       - name: Import Developer ID certificate
         env:
@@ -67,7 +67,8 @@ jobs:
             -workspace Hammerspoon.xcworkspace \
             -scheme Release \
             -configuration Release \
-            -destination platform=macOS \
+            -destination 'generic/platform=macOS' \
+            -derivedDataPath "$RUNNER_TEMP/LESRelease" \
             GCC_INSTRUMENT_PROGRAM_FLOW_ARCS=NO \
             GCC_TREAT_WARNINGS_AS_ERRORS=NO \
             CLANG_ENABLE_CODE_COVERAGE=NO \
@@ -82,7 +83,7 @@ jobs:
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          BUILT_APP=$(find "${HOME}/Library/Developer/Xcode/DerivedData" -type d -path '*/Build/Products/Release/Live Enhancement Suite Custom.app' -print -quit)
+          BUILT_APP="$RUNNER_TEMP/LESRelease/Build/Products/Release/Live Enhancement Suite Custom.app"
           : "${BUILT_APP:?Signed application was not produced}"
           ditto "${BUILT_APP}" "${APP_PATH}"
 
@@ -94,6 +95,9 @@ jobs:
             echo 'Refusing to publish an ad-hoc signed application' >&2
             exit 1
           fi
+
+      - name: Verify bundle policy and notices
+        run: bash scripts/verify-les-bundle.sh "$APP_PATH"
 
       - name: Notarize and staple app
         env:
@@ -169,6 +173,7 @@ jobs:
       - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
           gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1 || \

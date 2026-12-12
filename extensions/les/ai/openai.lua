@@ -2,6 +2,7 @@
 --  AI integration: shared OpenAI API client
 
 local openai = {}
+local credentials = require("ai.credentials")
 
 local API_URL = "https://api.openai.com/v1/chat/completions"
 local ERROR_DETAILS = {
@@ -19,16 +20,6 @@ local QUOTA_CODES = {
     organization_usage_limit_exceeded = true,
 }
 
---- Get the configured API key.
----@return string
-function openai.getKey()
-    if settingsManager and settingsManager["openaikey"]
-       and settingsManager["openaikey"]["value"] then
-        return tostring(settingsManager["openaikey"]["value"])
-    end
-    return ""
-end
-
 --- Get the configured model name.
 ---@return string
 function openai.getModel()
@@ -43,8 +34,8 @@ end
 --- Check whether an API key has been configured.
 ---@return boolean
 function openai.isConfigured()
-    local key = (openai.getKey() or ""):gsub("^%s*(.-)%s*$", "%1")
-    return key ~= "" and not key:find("未設定", 1, true)
+    local ref, key = credentials.values(settingsManager)
+    return ref ~= "" or key ~= nil
 end
 
 --- Return only local, allowlisted diagnostics. Upstream messages can echo API
@@ -72,31 +63,17 @@ local function requestError(status, body)
     return detail and (summary .. ": " .. detail) or summary
 end
 
---- Send a chat completion request (async).
----@param messages table  Array of {role, content} message objects
----@param callback fun(reply: string|nil, err: string|nil)
-function openai.chat(messages, callback)
-    if not openai.isConfigured() then
-        callback(nil, "APIキーが設定されていません。\n設定 → AI設定 で OpenAI API キーを入力してください。")
-        return
-    end
-
-    local encoded, payload = pcall(hs.json.encode, {
-        model       = openai.getModel(),
-        messages    = messages,
-        temperature = 0.7,
-    })
-    if not encoded or type(payload) ~= "string" then
-        callback(nil, "AI へのリクエストを作成できませんでした。もう一度お試しください。")
-        return
-    end
-
+local function send(payload, key, callback)
     local headers = {
         ["Content-Type"]  = "application/json",
-        ["Authorization"] = "Bearer " .. openai.getKey(),
+        ["Authorization"] = "Bearer " .. key,
     }
 
-    local started = pcall(hs.http.asyncPost, API_URL, payload, headers, function(status, body, _)
+    -- Keep the authorization header and project context on this endpoint.
+    local completed = false
+    local started = pcall(hs.http.doAsyncRequest, API_URL, "POST", payload, headers, function(status, body, _)
+        if completed then return end
+        completed = true
         if status ~= 200 then
             callback(nil, requestError(status, body))
             return
@@ -112,10 +89,44 @@ function openai.chat(messages, callback)
         else
             callback(nil, "空の応答が返されました")
         end
-    end)
-    if not started then
+    end, false) -- disable redirects
+    if not started and not completed then
+        completed = true
         callback(nil, "AI への接続を開始できませんでした。接続と設定を確認してください。")
     end
+end
+
+local features = {chat=true, recommend=true, namegen=true, summary=true}
+
+local function approved(feature)
+    if not features[feature] then return false end
+    local sendLabel = L("ai_consent_send")
+    local description = string.format(L("ai_consent_detail"), L("ai_consent_" .. feature))
+    -- Return is deliberately Cancel; an explicit second button is required.
+    return hs.dialog.blockAlert(L("ai_consent_title"), description,
+        L("ai_consent_cancel"), sendLabel, "informational") == sendLabel
+end
+
+--- Consent is checked for each request, including automatic requests and retries.
+function openai.chat(messages, callback, feature, isCurrent)
+    if not openai.isConfigured() then return callback(nil, "credential_failed") end
+    local model = openai.getModel()
+    local ref, legacy = credentials.values(settingsManager)
+    local encoded, payload = pcall(hs.json.encode, {model=model, messages=messages, temperature=0.7})
+    if not encoded or type(payload) ~= "string" then
+        return callback(nil, "AI へのリクエストを作成できませんでした。もう一度お試しください。")
+    end
+    local function current()
+        local liveRef, liveKey = credentials.values(settingsManager)
+        return isCurrent and isCurrent() and liveRef == ref and liveKey == legacy and openai.getModel() == model
+    end
+    local ok, agreed = pcall(approved, feature)
+    if not ok or not agreed or not current() then return callback(nil, "consent_cancelled") end
+    credentials.resolve(hs.host, settingsManager, function(key)
+        if not current() then return callback(nil, "consent_cancelled") end
+        if not key then return callback(nil, "credential_failed") end
+        send(payload, key, callback)
+    end)
 end
 
 return openai

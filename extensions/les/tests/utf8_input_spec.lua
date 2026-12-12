@@ -119,7 +119,7 @@ local function recommendRequestCount(extra, asInitialContext)
     webview.navigation("didFinishNavigation")
     if asInitialContext then return #requests end
     callbacks[1]("ready", nil)
-    usercontent.callback({ body = { action = "ask", extra = extra } })
+    usercontent.callback({ webView = webview, frameInfo = {mainFrame = true, securityOrigin = {protocol = "", host = ""}}, body = { action = "ask", extra = extra } })
     return #requests
 end
 

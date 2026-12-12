@@ -100,7 +100,7 @@ require("ai.chat")
 require("ai.recommend")
 require("ai.namegen")
 
-module:init()
+if module:init() == false then return end
 
 ---------------------------
 --  Stock menu contents  --
@@ -121,7 +121,20 @@ end
 
 require("lifecycle.reload")
 
-reloadLES() -- when the script reaches this point, reloadLES is executed for a first time - finally actually doing all the stuff up above.
+local applied, failedStep = reloadLES()
+if failedStep == "startup" then
+  HSMakeAlert(programName, L("startup_preferences_failed"), true, "warning")
+elseif failedStep == "menu" then
+  HSMakeAlert(programName, L("menu_refresh_failed"), true, "warning")
+elseif failedStep == "settings" then
+  HSMakeAlert(programName, L("settings_load_failed"), true, "warning")
+  return
+elseif failedStep == "preferences" then
+  HSMakeAlert(programName, L("settings_write_failed_alert"), true, "warning")
+  return
+elseif applied == false then
+  return
+end
 
 ---------------------------------------------
 --  Split modules: shortcuts, VST, macros  --

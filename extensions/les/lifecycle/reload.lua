@@ -10,6 +10,25 @@
 --  Cheats and eastereggs --
 ----------------------------
 
+-- Let Live mediate changes to an open project. Never close it or synthesize
+-- a response to a save dialog. Reuse an existing sample without replacing it.
+local function prepareSample()
+    local lessons = "als Lessons"
+    local folder = strJoinPaths(ScriptUserResourcesPath, lessons)
+    if not ShellCreateDirectory(folder) then return false end
+    local dir = hs.fs.symlinkAttributes(folder)
+    if not dir or dir.mode ~= "directory" then return false end
+    local function ensure(relative)
+        local path = strJoinPaths(ScriptUserResourcesPath, relative)
+        local existing = hs.fs.symlinkAttributes(path)
+        if existing then return existing.mode == "file" end
+        return ShellCopy(strJoinPaths(BundleResourceAssetsPath, relative), path)
+    end
+    if not ensure(strJoinPaths(lessons, "LessonsEN.txt")) or not ensure("als.als") then return false end
+    local project = strJoinPaths(ScriptUserResourcesPath, "als.als")
+    return os.execute("/usr/bin/open " .. strQuote(project)) == true
+end
+
 function cheatmenu()
     local button, enteredcheat = hs.dialog.textPrompt(
         L("cheat_title"),
@@ -30,37 +49,10 @@ function cheatmenu()
         elseif enteredcheat == "gaster" then
             os.exit()
         elseif enteredcheat == "collab bro" or enteredcheat == "als" or enteredcheat == "adg" then
-            if astBlockingQuery(
-                programName,
-                [[Doing this will exit your current project without saving. Are you sure?]]
-            ) == true then
-                local liveApp = getLiveHsAppObj()
-                if liveApp then liveApp:kill() end
-                if type(invalidateLiveAppCache) == "function" then invalidateLiveAppCache() end
-                hs.eventtap.keyStroke({"shift"}, "D", 0)
-                -- Non-blocking wait for Live to close. The old `while true do
-                -- astSleep(1) end` froze the entire app ~1s/iteration and hung
-                -- forever if the process became a zombie. Bounded to ~10s.
-                local elapsed = 0
-                hs.timer.waitUntil(
-                    function()
-                        elapsed = elapsed + 0.5
-                        if type(invalidateLiveAppCache) == "function" then invalidateLiveAppCache() end
-                        return getLiveHsAppObj() == nil or elapsed >= 10
-                    end,
-                    function()
-                        print("live is closed")
-                        ShellCreateDirectory(strJoinPaths(ScriptUserResourcesPath, "als Lessons"))
-                        ShellCopy(strJoinPaths(BundleResourceAssetsPath, strJoinPaths("als Lessons", "lessonsEN.txt")), strJoinPaths(ScriptUserResourcesPath, "als Lessons"))
-                        ShellCopy(strJoinPaths(BundleResourceAssetsPath, "als.als"), ScriptUserResourcesPath)
-                        print("done cloning project")
-                        hs.osascript.applescript([[delay 2
-          tell application "Finder" to open POSIX file "]] .. GetDataPath([[resources/als.als"]]))
-                    end,
-                    0.5
-                )
-                return true
-            end
+            if not HSMakeQuery(programName, L("sample_open_query")) then return false end
+            if prepareSample() then return true end
+            HSMakeAlert(programName, L("sample_open_failed"), true, "warning")
+            return false
 
         elseif enteredcheat == "303" or enteredcheat == "sylenth" then
             HSPlayAudioFile(strJoinPaths(BundleResourceAssetsPath, "arp303.mp3"), "thank you for trying this demo")
@@ -139,6 +131,62 @@ end
 --  Reloading  --
 -----------------
 
+local WATCH_LABEL = "org.les.watch.live"
+
+local function updateWatchAgent(enabled)
+    local directory = os.getenv("HOME") .. "/Library/LaunchAgents"
+    local path = directory .. "/" .. WATCH_LABEL .. ".plist"
+    local attrs = hs.fs.symlinkAttributes(path)
+    if attrs and (attrs.mode ~= "file" or (attrs.nlink or 1) ~= 1) then return false end
+    if not attrs and not enabled then return true end
+    local existing = attrs and hs.plist.read(path)
+    local args = type(existing) == "table" and existing.ProgramArguments
+    if attrs then
+        if type(args) ~= "table" or #args ~= 2 or existing.Label ~= WATCH_LABEL then return false end
+        if type(args[1]) ~= "string" or type(args[2]) ~= "string" then return false end
+        local function owned(app)
+            return app and (app == BundlePath or app:match("/Live Enhancement Suite Custom%.app$"))
+        end
+        local old = args[1] == "/bin/bash" and owned(args[2]:match("^(/.*%.app)/Contents/Resources/extensions/hs/les/assets/watch_live_launch%.sh$"))
+        local current = args[2] == "--watch-live" and owned(args[1]:match("^(/.*%.app)/Contents/Frameworks/hs/hs$"))
+        if not old and not current then return false end
+    end
+    local function loaded()
+        return os.execute("/bin/launchctl list " .. WATCH_LABEL .. " >/dev/null 2>&1") == true
+    end
+    local function stop()
+        if not loaded() then return true end
+        return os.execute("/bin/launchctl unload " .. strQuote(path)) == true and not loaded()
+    end
+    if not enabled then
+        return stop() and os.remove(path) == true
+    end
+    local executable = BundlePath .. "/Contents/Frameworks/hs/hs"
+    local matches = type(args) == "table" and args[1] == executable and args[2] == "--watch-live"
+        and existing.Label == WATCH_LABEL and existing.KeepAlive == true and existing.RunAtLoad == true
+        and not existing.StandardOutPath and not existing.StandardErrorPath
+    if matches and loaded() then return true end
+    if not matches then
+        local content = hs.plist.writeString({
+            Label = WATCH_LABEL, ProgramArguments = {executable, "--watch-live"},
+            RunAtLoad = true, KeepAlive = true,
+        })
+        if type(content) ~= "string" or not ShellCreateDirectory(directory) then return false end
+        -- Never replace the file while launchd could still be running its
+        -- previous command. On a failed load the next reload retries the new one.
+        if attrs and not stop() then return false end
+        if not ShellOverwriteFile(content, path) then return false end
+    end
+    return os.execute("/bin/launchctl load " .. strQuote(path)) == true and loaded()
+end
+
+local function tryMenuStep(name, step)
+    local ok, result = pcall(step)
+    if ok and result ~= false then return true end
+    print("[LES] menu update failed: " .. name)
+    return false
+end
+
 function reloadLES()
     -- this function is the heart of the program, reloadLES() (re)builds all of the user configuration.
     -- this is nescesary because restarting hammerspoon is frustratingly slow compared to restarting ahk; so instead I'm manually clearing and rewriting everything when you hit "reload".
@@ -149,126 +197,41 @@ function reloadLES()
     -- settings file has been read and initialized successfully.
     if settingsManager:init() == false then
         print("reloadLES(): settings initialization failed; keeping current menus")
-        return false
+        return false, "settings"
     end
-    clearcategories()
-    -- Delete invisible menubar items before dropping refs; otherwise each reload leaks
-    -- NSStatusItems and hs.menubar.new() can return nil (main LES icon vanishes).
-    if pluginMenu ~= nil then
-        pcall(function()
-            pluginMenu:delete()
-        end)
-        pluginMenu = nil
-    end
-    if pianoMenu ~= nil then
-        pcall(function()
-            pianoMenu:delete()
-        end)
-        pianoMenu = nil
-    end
-    testmenuconfig()
-    settingsManager:parse()
+    if testmenuconfig() == false then return false end
+    if settingsManager:parse() == false then return false, "preferences" end
     settingsManager:map()
+    if type(resetVstWindowState) == "function" then resetVstWindowState() end
+    if type(_G.refreshPianoShortcut) == "function" then _G.refreshPianoShortcut() end
+    -- rebuildRcMenu releases the old pair only after both replacements exist.
+    clearcategories()
     -- Guard buildPluginMenu so one malformed menuconfig line cannot abort
     -- the rest of reloadLES() (menu bar, startup daemon, watch agent, etc.).
-    local okBuild, errBuild = pcall(buildPluginMenu)
-    if not okBuild then
-        print("reloadLES(): buildPluginMenu() failed: " .. tostring(errBuild))
-    end
-    local okBar, errBar = pcall(buildMenuBar)
-    if not okBar then print("reloadLES(): buildMenuBar() failed: " .. tostring(errBar)) end
-    local okRc, errRc = pcall(rebuildRcMenu)
-    if not okRc then print("reloadLES(): rebuildRcMenu() failed: " .. tostring(errRc)) end
-    if _G.addtostartup == 1 then -- this thing adds a startup daemon for LES when enabled and removes it when you turn it off.
-        print("startup = true")
-        hs.autoLaunch(true)
-        os.execute("launchctl load " .. strQuote(BundleResourcePath .. "/assets/live.enhancement.suite.plist"))
-    else
-        print("startup = false")
-        hs.autoLaunch(false)
-        os.execute("launchctl unload " .. strQuote(BundleResourcePath .. "/assets/live.enhancement.suite.plist"))
-    end
-
-    -- Launch Agent: watch for Ableton Live and auto-start LES
-    local watchPlistDest = os.getenv("HOME") .. "/Library/LaunchAgents/org.les.watch.live.plist"
-    if _G.launchwithlive == 1 then
-        print("launchwithlive = true")
-        local scriptPath = BundleResourcePath .. "/assets/watch_live_launch.sh"
-        -- XML-escape the path before embedding it in the plist <string>; an
-        -- install path containing &, <, or > would otherwise corrupt the plist.
-        local function xmlEscape(s)
-            return (s or ""):gsub("&", "&amp;"):gsub("<", "&lt;"):gsub(">", "&gt;")
-        end
-        -- Generate plist with the correct script path
-        local plistContent = table.concat({
-            [[<?xml version="1.0" encoding="UTF-8"?>]],
-            [[<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">]],
-            [[<plist version="1.0">]],
-            [[<dict>]],
-            [[	<key>Label</key>]],
-            [[	<string>org.les.watch.live</string>]],
-            [[	<key>ProgramArguments</key>]],
-            [[	<array>]],
-            [[		<string>/bin/bash</string>]],
-            [[		<string>]] .. xmlEscape(scriptPath) .. [[</string>]],
-            [[	</array>]],
-            [[	<key>RunAtLoad</key>]],
-            [[	<true/>]],
-            [[	<key>KeepAlive</key>]],
-            [[	<true/>]],
-            [[	<key>StandardOutPath</key>]],
-            [[	<string>/tmp/les-watch-live.log</string>]],
-            [[	<key>StandardErrorPath</key>]],
-            [[	<string>/tmp/les-watch-live.log</string>]],
-            [[</dict>]],
-            [[</plist>]],
-        }, "\n")
-        -- Write plist to ~/Library/LaunchAgents/
-        ShellCreateDirectory(os.getenv("HOME") .. "/Library/LaunchAgents")
-        local f = io.open(watchPlistDest, "w")
-        if f then
-            f:write(plistContent)
-            if f:close() then
-                os.execute("launchctl load " .. strQuote(watchPlistDest) .. " 2>/dev/null")
-            else
-                print("[LES] failed to finalize watch-live LaunchAgent plist; not loading")
-            end
-        else
-            print("[LES] failed to write watch-live LaunchAgent plist; not loading")
-        end
-    else
-        print("launchwithlive = false")
-        os.execute("launchctl unload " .. strQuote(watchPlistDest) .. " 2>/dev/null")
-        os.remove(watchPlistDest)
-    end
-
+    local okBuild = tryMenuStep("buildPluginMenu", buildPluginMenu)
+    local okBar = tryMenuStep("buildMenuBar", buildMenuBar)
+    local okRc = okBuild and tryMenuStep("rebuildRcMenu", rebuildRcMenu)
+    -- hs.autoLaunch manages this bundle directly. The legacy LaunchAgent
+    -- referred to a different, non-Custom bundle and is not a second login item.
+    local wanted = _G.addtostartup == 1
+    local loginOK = hs.autoLaunch() == wanted or hs.autoLaunch(wanted) == wanted
+    local watchOK = updateWatchAgent(_G.launchwithlive == 1)
     cheats()
+    if not loginOK or not watchOK then
+        print("[startup] could not apply login item or Live watcher")
+        return false, "startup"
+    end
+    if not okBar or not okRc then return false, "menu" end
+    return true
 end
 
 function quickreload()
+    if testmenuconfig() == false then return false end
     -- this quickreload function is used by the dynamicreload feature. The function is executed right before opening the plugin menu, causing the contents to refresh automatically.
     -- it's shorter, smaller, and thus lighter than the full fat reloadLES() function (which became kind of bloaty over time).
     clearcategories()
-    if pluginMenu ~= nil then
-        pcall(function()
-            pluginMenu:delete()
-        end)
-        pluginMenu = nil
-    end
-    if pianoMenu ~= nil then
-        pcall(function()
-            pianoMenu:delete()
-        end)
-        pianoMenu = nil
-    end
-    testmenuconfig()
-    -- Same guard as reloadLES(): a malformed menuconfig line must not abort
-    -- the dynamic quick reload.
-    local okBuild, errBuild = pcall(buildPluginMenu)
-    if not okBuild then
-        print("quickreload(): buildPluginMenu() failed: " .. tostring(errBuild))
-    end
-    rebuildRcMenu()
+    return tryMenuStep("buildPluginMenu", buildPluginMenu)
+        and tryMenuStep("rebuildRcMenu", rebuildRcMenu)
 end
 
 function InstallInsertWhere()
@@ -276,9 +239,17 @@ function InstallInsertWhere()
         HSMakeAlert(programName, L("insertwhere_location_alert"), true)
         local extractLocation = hs.dialog.chooseFileOrFolder(L("insertwhere_folder_dialog"),
             "~/Music/Ableton", false, true, false)
-        if extractLocation ~= nil then
-            ShellCopy(strJoinPaths(BundleResourceAssetsPath, "InsertWhere.amxd"), extractLocation["1"])
-            HSMakeAlert(programName, L("insertwhere_success"), true)
+        if not extractLocation then return end
+        local directory = extractLocation["1"]
+        local name = "InsertWhere.amxd"
+        if type(directory) ~= "string" or directory:sub(1, 1) ~= "/" then
+            return HSMakeAlert(programName, L("insertwhere_failed"), true, "warning")
         end
+        local destination = strJoinPaths(directory, name)
+        if hs.fs.symlinkAttributes(destination) and not HSMakeQuery(programName, L("insertwhere_replace")) then return end
+        if not ShellCopy(strJoinPaths(BundleResourceAssetsPath, name), destination) then
+            return HSMakeAlert(programName, L("insertwhere_failed"), true, "warning")
+        end
+        HSMakeAlert(programName, L("insertwhere_success"), true)
     end
 end

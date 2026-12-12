@@ -6,20 +6,24 @@
 --  Distributed under the MIT software license, see the accompanying
 --  file COPYING.txt or visit https://opensource.org/license/mit/
 
+local writeAtomic = require("util.atomicfile")
+
 -- Converts a file to a newline-separated index table
 function fileToTable(filePath, retTable)
   local fileHdl = io.open(filePath, "r")
   if not fileHdl then
     return false
   end
-  for _line in fileHdl:lines() do
-    table.insert(retTable, _line)
-  end
-  local closed, closeErr = fileHdl:close()
-  if not closed then
-    print("fileToTable(): failed to close input file: " .. tostring(closeErr))
+  local lines = {}
+  local read = pcall(function()
+    for line in fileHdl:lines() do lines[#lines + 1] = line end
+  end)
+  local closed = fileHdl:close()
+  if not read or not closed then
+    print("fileToTable(): failed to read or close input file")
     return false
   end
+  table.move(lines, 1, #lines, #retTable + 1, retTable)
   return true
 end
 
@@ -33,61 +37,21 @@ end
 ---@param retTable table
 ---@return boolean ok
 function tableToFile(filePath, retTable)
-  local tmpPath = filePath .. ".tmp"
-  -- Never follow an existing link/device at the scratch path. The settings
-  -- directory is private; checking before opening also avoids stale links
-  -- left by another tool overwriting an unrelated file.
-  if hs and hs.fs and type(hs.fs.symlinkAttributes) == "function" then
-    local inspected, attrs = pcall(hs.fs.symlinkAttributes, tmpPath)
-    if not inspected or (attrs and attrs.mode ~= "file") then
-      print("tableToFile(): unsafe temporary path; keeping original file")
-      return false
+  local function secure(path)
+    if type(SetSecureFileMode) == "function" then return SetSecureFileMode(path) end
+    return os.execute("/bin/chmod 600 " .. strQuote(path)) == true
+  end
+  return writeAtomic(filePath, function(file)
+    local maxIdx = 0
+    for k in pairs(retTable) do
+      if type(k) == "number" and k > maxIdx then maxIdx = k end
     end
-  end
-  local fileHdl = io.open(tmpPath, "w")
-  if not fileHdl then
-    print("tableToFile(): failed to open for write: " .. tostring(tmpPath))
-    return false
-  end
-  local function discardTemp(stage, err, alreadyClosed)
-    if not alreadyClosed then fileHdl:close() end
-    os.remove(tmpPath)
-    print("tableToFile(): failed to " .. stage .. " temp file: " .. tostring(err))
-    return false
-  end
-  -- A new file starts with the process umask. Restrict the empty file BEFORE
-  -- writing any API key, and fail closed if chmod fails. This also keeps 600
-  -- permissions across the atomic rename without a shell stat subprocess.
-  local secured, modeOK = pcall(function()
-    if type(SetSecureFileMode) == "function" then return SetSecureFileMode(tmpPath) end
-    -- util.io is also usable before helpers.lua is loaded.
-    return os.execute("chmod 600 " .. strQuote(tmpPath)) == true
-  end)
-  if not secured or modeOK ~= true then return discardTemp("secure", "owner-only permissions unavailable") end
-  local maxIdx = 0
-  for k in pairs(retTable) do
-    if type(k) == "number" and k > maxIdx then
-      maxIdx = k
+    for idx = 1, maxIdx do
+      local value = retTable[idx]
+      if value ~= nil and not file:write(value, "\n") then return false end
     end
-  end
-  for idx = 1, maxIdx do
-    local val = retTable[idx]
-    if val ~= nil then
-      local written, writeErr = fileHdl:write(val, "\n")
-      if not written then return discardTemp("write", writeErr) end
-    end
-  end
-  local flushed, flushErr = fileHdl:flush()
-  if not flushed then return discardTemp("flush", flushErr) end
-  local closed, closeErr = fileHdl:close()
-  if not closed then return discardTemp("close", closeErr, true) end
-  local renamed, renameErr = os.rename(tmpPath, filePath)
-  if not renamed then
-    os.remove(tmpPath)
-    print("tableToFile(): failed to rename temp over destination: " .. tostring(renameErr))
-    return false
-  end
-  return true
+    return true
+  end, _ENV, secure)
 end
 
 -- Checks if a file is present

@@ -379,7 +379,6 @@
 - (void)tableView:(NSTableView *)tableView didClickedRow:(NSInteger)row {
     //NSLog(@"didClickedRow: %li", (long)row);
     if (row >= 0 && row < [[self getChoices] count]) {
-        self.hasChosen = YES;
         LuaSkin *skin = [LuaSkin sharedWithState:NULL];
         _lua_stackguard_entry(skin.L);
         NSDictionary *choice = [[self getChoices] objectAtIndex:row];
@@ -389,6 +388,8 @@
             [skin pushNSObject:choice];
             [skin protectedCallAndError:@"hs.chooser:invalidCallback" nargs:1 nresults:0];
         } else if (self.completionCallbackRef != LUA_NOREF && self.completionCallbackRef != LUA_REFNIL) {
+            // Invalid rows remain open and must still cancel on Escape or focus loss.
+            self.hasChosen = YES;
             [self hide];
             [skin pushLuaRef:self.refTable ref:self.completionCallbackRef];
             [skin pushNSObject:choice];

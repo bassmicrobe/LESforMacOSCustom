@@ -16,7 +16,7 @@ permissions:
 jobs:
   build:
     name: Build and Test
-    runs-on: macos-14
+    runs-on: macos-15
     permissions:
       contents: read
     env:
@@ -25,7 +25,7 @@ jobs:
     steps:
       - uses: maxim-lobanov/setup-xcode@ed7a3b1fda3918c0306d1b724322adc0b8cc0a90 # v1
         with:
-          xcode-version: 15.4
+          xcode-version: '16.4'
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -34,6 +34,9 @@ jobs:
 
       - name: Prepare environment
         run: ./scripts/github-ci-pre.sh
+
+      - name: Check Live events and Spoon updates without starting apps
+        run: bash scripts/test-les-macos.sh --standalone
 
       - name: Build for testing
         run: ./scripts/github-ci-testbuild.sh

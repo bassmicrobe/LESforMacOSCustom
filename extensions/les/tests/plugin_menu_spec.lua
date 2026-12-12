@@ -64,7 +64,91 @@ end
 
 -- ── Tests ─────────────────────────────────────────────────────────────
 
+describe("runtime menu failures", function()
+    local function harness(makeItem)
+        local env = setmetatable({
+            _G = {texticon=1}, print = function() end,
+            GetDataPath = function() return "missing" end,
+            io = {open = function() return nil, "read failed" end},
+            getMenuBar = function() return {} end, ScriptUserResourcesPath = false,
+            hs = {menubar={new=makeItem}}, menu = {}, ShiftDoubleRightClickMenu = {},
+        }, {__index=_G})
+        assert(loadfile("extensions/les/menus/plugin.lua", "t", env))()
+        return env
+    end
+
+    it("rejects an unreadable menu or unavailable status items", function()
+        local env = harness(function() return nil end)
+        assert.is_false(env.buildPluginMenu())
+        assert.is_false(env.buildMenuBar())
+        assert.is_false(env.rebuildRcMenu())
+    end)
+
+    it("does not claim menu installation when setMenu fails", function()
+        local function noop() end
+        local env = harness(function()
+            return {setTitle=noop, setTooltip=noop, setIcon=noop, delete=noop,
+                    setMenu=function() error("menu unavailable") end}
+        end)
+        assert.is_false(env.buildMenuBar())
+        assert.is_false(env.rebuildRcMenu())
+    end)
+
+    it("keeps the previous popup pair and releases provisional items after a partial failure", function()
+        local created, deleted = 0, 0
+        local function newItem(visible)
+            assert.is_false(visible)
+            created = created + 1
+            if created == 4 then return nil end
+            return {setMenu=function(self) return self end, setTitle=function(self) return self end,
+                    delete=function() deleted=deleted+1 end}
+        end
+        local env = harness(newItem)
+        assert.is_true(env.rebuildRcMenu())
+        local plugin, piano = env.pluginMenu, env.pianoMenu
+        assert.is_false(env.rebuildRcMenu())
+        assert.are.equal(plugin, env.pluginMenu)
+        assert.are.equal(piano, env.pianoMenu)
+        assert.are.equal(1, deleted)
+        assert.is_true(env.rebuildRcMenu())
+        assert.are_not.equal(plugin, env.pluginMenu)
+        assert.are_not.equal(piano, env.pianoMenu)
+        assert.are.equal(3, deleted)
+    end)
+end)
+
 describe("buildPluginMenu nesting", function()
+    it("keeps the active menu if a new file has an incomplete pair or an impossible folder jump", function()
+        local root = build('/Current\nOne\n"1"\nEnd\n')
+        for _, source in ipairs({'/New\nBroken\nEnd\n', '/New\n///Skip\nOne\n"1"\nEnd\n'}) do
+            local f = assert(io.open(_fixturePath, 'w'))
+            assert(f:write(source))
+            assert(f:close())
+            assert.is_false(buildPluginMenu())
+            assert.are.equal(root, _G.menu)
+            assert.same({"One"}, titles(item(root, "Current").menu))
+        end
+    end)
+
+    it("routes a row and a separator after a nested section to the current parent, not the previous one", function()
+        local root = build('/First\nA\n"A"\n/Second\n//Tools\nB\n"B"\n..\n--\nC\n"C"\nEnd')
+        assert.same({"A"}, titles(item(root, "First").menu))
+        assert.same({"Tools", "-", "C"}, titles(item(root, "Second").menu))
+    end)
+
+    it("separates repeated subfolder names and merges incremental scans only within the same parent", function()
+        local root = build('/First\n//FX\nA\n"A"\n..\n/Second\n//FX\nB\n"B"\n..\n/First\nC\n"C"\nEnd')
+        local first, second = item(root, "First").menu, item(root, "Second").menu
+        assert.same({"FX", "C"}, titles(first))
+        assert.same({"A"}, titles(item(first, "FX").menu))
+        assert.same({"B"}, titles(item(second, "FX").menu))
+    end)
+
+    it("only treats the standalone Readme action as a command", function()
+        local root = build('/Utility\nReadme Synth\n"readme" vst\nReadme\nEnd\n')
+        local utility = assert(item(root, "Utility"))
+        assert.are.same({"Readme Synth"}, titles(utility.menu))
+    end)
 
     it("retains comma-bearing category names and nested sibling folders", function()
         local root = build([[

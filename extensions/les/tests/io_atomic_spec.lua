@@ -1,6 +1,7 @@
 -- SPDX-License-Identifier: MIT
 
 local SOURCE_PATH = "extensions/les/util/io.lua"
+package.path = package.path .. ";extensions/les/?.lua"
 
 local function createHarness(failure)
     local writes = {}
@@ -105,6 +106,26 @@ describe("atomic file save", function()
 end)
 
 describe("file read status", function()
+    it("closes the input and does not return partial lines after an I/O error", function()
+        local closed, output = false, {"prior"}
+        local environment = setmetatable({
+            io = {open = function()
+                local first = true
+                return {
+                    lines = function() return function()
+                        if first then first = false return "autoadd = 0" end
+                        error("fixture read error")
+                    end end,
+                    close = function() closed = true return true end,
+                }
+            end},
+        }, {__index = _G})
+        assert(loadfile(SOURCE_PATH, "t", environment))()
+        assert.is_false(environment.fileToTable("/fixture/settings.ini", output))
+        assert.is_true(closed)
+        assert.same({"prior"}, output)
+    end)
+
     it("reports failure when closing the input file fails", function()
         local environment = setmetatable({
             io = {open = function()
