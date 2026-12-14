@@ -97,6 +97,7 @@
 }
 
 - (void)testRotation {
+    XCTSkipIf(self.isGitHubActions, @"The hosted macOS virtual display rejects rotation changes.");
     // FIXME: This should really be an async test which checks that rotations happened. Right now we are just blindly assuming they happen.
     RUN_LUA_TEST()
 }

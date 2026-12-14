@@ -46,7 +46,7 @@ static int access_capslock(int op){
 		if (kr != KERN_SUCCESS)
 		{
 			IOServiceClose(ioc);
-			fprintf(stderr, "IOHIDSetModifierLockState() failed: %x\n", kr);
+			fprintf(stderr, "IOHIDSetModifierLockState() failed: %x\n", (unsigned int)kr);
 			return (int) kr;
 		}
 		break;
@@ -55,7 +55,7 @@ static int access_capslock(int op){
 		if (kr != KERN_SUCCESS)
 		{
 			IOServiceClose(ioc);
-			fprintf(stderr, "IOHIDGetModifierLockState() failed: %x\n", kr);
+			fprintf(stderr, "IOHIDGetModifierLockState() failed: %x\n", (unsigned int)kr);
 			return (int) kr;
 		}
 		state = !state;
@@ -63,7 +63,7 @@ static int access_capslock(int op){
 		if (kr != KERN_SUCCESS)
 		{
 			IOServiceClose(ioc);
-			fprintf(stderr, "IOHIDSetModifierLockState() failed: %x\n", kr);
+			fprintf(stderr, "IOHIDSetModifierLockState() failed: %x\n", (unsigned int)kr);
 			return (int) kr;
 		}
 		break;
@@ -75,6 +75,9 @@ static int access_capslock(int op){
 			//fprintf(stderr, "IOHIDGetModifierLockState() failed: %x\n", kr);
 			return (int) kr;
 		}
+		break;
+	default:
+		// Invalid operation: leave the device untouched and close it below.
 		break;
 	}
 

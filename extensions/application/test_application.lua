@@ -22,18 +22,20 @@ end
 
 function testAttributesFromBundleID()
   local appName = "Safari"
-  local appPath = "/Applications/Safari.app"
   local bundleID = "com.apple.Safari"
 
   assertTrue(hs.application.launchOrFocusByBundleID(bundleID))
 
   local app = hs.application.applicationsForBundleID(bundleID)[1]
   assertIsEqual(appName, app:name())
-  assertIsEqual(appPath, app:path())
+  -- On recent macOS the running Safari may live in the system Cryptex.
+  -- Check the bundle at each resolved path, not an installation alias.
+  assertIsEqual(bundleID, hs.application.infoForBundlePath(app:path()).CFBundleIdentifier)
   assertIsString(tostring(app))
 
   assertIsEqual(appName, hs.application.nameForBundleID(bundleID))
-  assertIsEqual(appPath, hs.application.pathForBundleID(bundleID))
+  local resolved = hs.application.pathForBundleID(bundleID)
+  assertIsEqual(bundleID, hs.application.infoForBundlePath(resolved).CFBundleIdentifier)
 
   assertIsEqual("Safari", hs.application.infoForBundleID("com.apple.Safari")["CFBundleExecutable"])
   assertIsNil(hs.application.infoForBundleID("some.nonsense"))
@@ -45,8 +47,8 @@ function testAttributesFromBundleID()
 end
 
 function testBasicAttributes()
-  local appName = "Hammerspoon"
-  local bundleID = "org.les.Live-Enhancement-Suite"
+  local appName = "Live Enhancement Suite Custom"
+  local bundleID = "org.les.Live-Enhancement-Suite-Custom"
   local currentPID = hs.processInfo.processID
 
   assertIsNil(hs.application.applicationForPID(1))
@@ -207,11 +209,16 @@ function testWindowsValues()
   return success()
 end
 
+-- AppKit can use the running product name in place of the title in MainMenu.xib.
+local function assertHostMenu(menu)
+  assertTrue(menu.AXTitle == "Live Enhancement Suite Custom" or menu.AXTitle == "Hammerspoon")
+end
+
 function testMenus()
-  local app = hs.application.get("Hammerspoon")
+  local app = hs.application.applicationForPID(hs.processInfo.processID)
   local menus = app:getMenuItems()
   assertIsTable(menus)
-  assertIsEqual("Hammerspoon", menus[1]["AXTitle"])
+  assertHostMenu(menus[1])
 
   local item = app:findMenuItem({"Edit", "Cut"})
   assertIsTable(item)
@@ -237,7 +244,7 @@ function testMenus()
 end
 
 function testMenusAsync()
-  local app = hs.application.get("Hammerspoon")
+  local app = hs.application.applicationForPID(hs.processInfo.processID)
   local value = app:getMenuItems(function(menutable) menuTestValue = menutable end)
   assertIsUserdataOfType("hs.application", value)
   return success()
@@ -245,7 +252,7 @@ end
 
 function testMenusAsyncValues()
   assertIsTable(menuTestValue)
-  assertIsEqual("Hammerspoon", menuTestValue[1]["AXTitle"])
+  assertHostMenu(menuTestValue[1])
   return success()
 end
 

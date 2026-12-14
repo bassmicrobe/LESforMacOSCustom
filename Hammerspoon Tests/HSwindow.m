@@ -7,6 +7,7 @@
 //
 
 #import "HSTestCase.h"
+#import <ApplicationServices/ApplicationServices.h>
 
 @interface HSwindowTests : HSTestCase
 
@@ -42,6 +43,8 @@
 }
 
 - (void)testFocusedWindow {
+    XCTSkipIf(self.isGitHubActions && !AXIsProcessTrusted(),
+              @"System-wide focusedWindow needs Accessibility permission on the hosted runner.");
     RUN_LUA_TEST()
 }
 

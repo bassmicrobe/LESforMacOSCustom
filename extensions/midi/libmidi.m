@@ -665,11 +665,6 @@ static int midi_callback(lua_State *L) {
                 if (wrapper.callbackRef != LUA_NOREF) {
 
                     //
-                    // Update Callback Function:
-                    //
-                    [skin pushLuaRef:refTable ref:wrapper.callbackRef];
-
-                    //
                     // Get Device Name:
                     //
                     NSString *deviceName;
@@ -765,11 +760,15 @@ static int midi_callback(lua_State *L) {
                             commandTypeString = @"systemKeepAlive";
                             break;
                         }
-                    };
+                        default:
+                            // Ignore unrecognized events before touching the Lua stack.
+                            continue;
+                    }
 
                     //
                     // Push Values:
                     //
+                    [skin pushLuaRef:refTable ref:wrapper.callbackRef];
                     [skin pushNSObject:wrapper];                ///    * `object`       - The `hs.midi` object.
                     [skin pushNSObject:deviceName];             ///    * `deviceName`   - The device name as a string.
                     [skin pushNSObject:commandTypeString];      ///    * `commandType`  - Type of MIDI message as a string.
@@ -986,7 +985,11 @@ static int midi_callback(lua_State *L) {
                             lua_pushboolean(L, isVirtual);                         lua_setfield(L, -2, "isVirtual");
                             break;
                         }
-                    };
+                        default:
+                            // Preserve the fifth callback argument for a newly named command.
+                            lua_newtable(L);
+                            break;
+                    }
 
                     [skin protectedCallAndError:@"hs.midi callback" nargs:5 nresults:0];
                 }

@@ -15,3 +15,8 @@
 // and make Xcode report duplicate outputs.
 GCC_INSTRUMENT_PROGRAM_FLOW_ARCS = YES
 GCC_GENERATE_TEST_COVERAGE_FILES = YES
+
+// Xcode 16 includes optional DerivedSources and Products/include paths even
+// when not generated. Keep those warnings visible without failing -Weverything
+// targets. Missing headers and all other -Werror diagnostics still fail.
+WARNING_CFLAGS = $(inherited) -Wno-error=missing-include-dirs

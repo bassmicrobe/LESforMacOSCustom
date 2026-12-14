@@ -14,7 +14,7 @@ function testAppFromWindowTitle()
   hs.openConsole()
   local app = hs.appfinder.appFromWindowTitle("Hammerspoon Console")
   assertIsUserdata(app)
-  assertIsEqual("Hammerspoon", app:name())
+  assertIsEqual("Live Enhancement Suite Custom", app:name())
 
   assertIsNil(hs.appfinder.appFromWindowTitle("Window title that should never exist"))
 
@@ -25,7 +25,7 @@ function testAppFromWindowTitlePattern()
   hs.openConsole()
   local app = hs.appfinder.appFromWindowTitlePattern("Ha.* Console")
   assertIsUserdata(app)
-  assertIsEqual("Hammerspoon", app:name())
+  assertIsEqual("Live Enhancement Suite Custom", app:name())
 
   assertIsNil(hs.appfinder.appFromWindowTitlePattern("Not going .* match"))
 

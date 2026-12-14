@@ -7,6 +7,7 @@
 //
 
 #import "HSTestCase.h"
+#import <ApplicationServices/ApplicationServices.h>
 
 @interface HSuielementTests : HSTestCase
 
@@ -44,6 +45,8 @@
 
 - (void)testHammerspoonElements {
     SKIP_IN_TRAVIS()
+    XCTSkipIf(self.isGitHubActions && !AXIsProcessTrusted(),
+              @"System-wide focusedElement needs Accessibility permission on the hosted runner.");
     RUN_LUA_TEST()
 }
 
