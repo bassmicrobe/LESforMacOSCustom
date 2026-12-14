@@ -12,6 +12,17 @@
 @property (nonatomic, copy) NSString *serialNumber;
 @end
 
+static NSData *encodedImageData(NSImage *image, HSStreamDeckImageCodec codec) {
+    if (codec == STREAMDECK_CODEC_BMP) {
+        return [image bmpData];
+    }
+    if (codec == STREAMDECK_CODEC_JPEG) {
+        return [image jpegData];
+    }
+    [LuaSkin logError:@"Unknown image codec for hs.streamdeck device"];
+    return nil;
+}
+
 @implementation HSStreamDeckDevice
 - (id)initWithDevice:(IOHIDDeviceRef)device manager:(id)manager {
     self = [super init];
@@ -407,20 +418,9 @@
     renderImage = [renderImage imageRotated:self.imageAngle];
     renderImage = [renderImage flipImage:self.imageFlipX vert:self.imageFlipY];
 
-    NSData *data = nil;
-
-    switch (self.imageCodec) {
-        case STREAMDECK_CODEC_BMP:
-            data = [renderImage bmpData];
-            break;
-
-        case STREAMDECK_CODEC_JPEG:
-            data = [renderImage jpegData];
-            break;
-
-        case STREAMDECK_CODEC_UNKNOWN:
-            [LuaSkin logError:@"Unknown image codec for hs.streamdeck device"];
-            break;
+    NSData *data = encodedImageData(renderImage, self.imageCodec);
+    if (!data) {
+        return;
     }
 
     // Writing the image to hardware is a device-specific operation, so hand it off to our subclasses
@@ -522,20 +522,9 @@
     renderImage = [renderImage imageRotated:self.imageAngle];
     renderImage = [renderImage flipImage:self.imageFlipX vert:self.imageFlipY];
 
-    NSData *data = nil;
-
-    switch (self.imageCodec) {
-        case STREAMDECK_CODEC_BMP:
-            data = [renderImage bmpData];
-            break;
-
-        case STREAMDECK_CODEC_JPEG:
-            data = [renderImage jpegData];
-            break;
-
-        case STREAMDECK_CODEC_UNKNOWN:
-            [LuaSkin logError:@"Unknown image codec for hs.streamdeck device"];
-            break;
+    NSData *data = encodedImageData(renderImage, self.imageCodec);
+    if (!data) {
+        return;
     }
 
     // Writing the image to hardware is a device-specific operation, so hand it off to our subclasses

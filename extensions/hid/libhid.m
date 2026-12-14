@@ -76,6 +76,9 @@ static int access_capslock(int op){
 			return (int) kr;
 		}
 		break;
+	default:
+		// Invalid operation: leave the device untouched and close it below.
+		break;
 	}
 
 	IOServiceClose(ioc);
