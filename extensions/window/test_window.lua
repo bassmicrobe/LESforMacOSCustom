@@ -61,9 +61,16 @@ function testSnapshots()
   return success()
 end
 
-function testTitle()
+-- Window property checks need the console, not system-wide AX focus.
+local function openConsoleWindow()
   hs.openConsole()
-  local win = hs.window.focusedWindow()
+  local win = hs.console.hswindow()
+  assertIsNotNil(win)
+  return win
+end
+
+function testTitle()
+  local win = openConsoleWindow()
   local title = win:title()
   assertIsString(title)
   assertIsEqual("Hammerspoon Console", win:title())
@@ -81,8 +88,7 @@ function testRoles()
 end
 
 function testTopLeft()
-  hs.openConsole()
-  local win = hs.window.focusedWindow()
+  local win = openConsoleWindow()
   local topLeftOrig = win:topLeft()
   assertIsTable(topLeftOrig)
   local topLeftNew = hs.geometry.point(topLeftOrig.x + 1, topLeftOrig.y + 1)
@@ -122,15 +128,13 @@ function testMinimize()
 end
 
 function testPID()
-  hs.openConsole()
-  local win = hs.window.focusedWindow()
+  local win = openConsoleWindow()
   assertIsEqual(win:pid(), hs.processInfo["processID"])
   return success()
 end
 
 function testApplication()
-  hs.openConsole()
-  local win = hs.window.focusedWindow()
+  local win = openConsoleWindow()
   local app = win:application()
   assertIsUserdataOfType("hs.application", app) -- This will fail right now, because hs.application doesn't have a __type metatable entry
   return success()
