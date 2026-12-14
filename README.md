@@ -36,6 +36,7 @@ Ableton Live が前面にあるときだけショートカットが有効にな�
 - C++（LuaSkin・ネイティブ拡張）
 - Python 3（ドキュメント生成。Jinja2 / mistune / pygments）
 - Xcode 14.1 以上 / CocoaPods
+- GitHub Actions（CI・ビルド・リリース）：macOS 15 + Xcode 16.4 / Ubuntu 24.04。Node.js 24 対応の actions/checkout v7、actions/upload-artifact v6、actions/download-artifact v7 をコミット SHA で固定。アプリ本体に Node.js は不要です。
 - Docker + [busted](https://github.com/lunarmodules/busted) + luacheck（Lua テスト・静的解析）
 
 ## セットアップ

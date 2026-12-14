@@ -2,6 +2,10 @@
 
 -- Function to test that all extensions load correctly
 function testrequires()
+  -- LES is loaded separately; do not advertise its resource directory as a module.
+  assertIsNil(hs._extensions.les)
+  local startup = hs.processInfo.resourcePath .. "/extensions/hs/les/jumpstart.lua"
+  assert(loadfile(startup)) -- parse the bundled startup script without executing it
   failed = {}
   for k,v in pairs(hs._extensions) do
     print(string.format("checking extension '%s'", k))

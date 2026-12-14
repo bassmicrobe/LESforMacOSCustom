@@ -6,6 +6,12 @@ set -o pipefail
 
 export IS_CI=1
 
+# xcodebuild strips unprefixed variables from the XCTest runner. Pass only
+# the hosted-CI marker needed by HSTestCase, never the whole environment.
+if [[ "${GITHUB_ACTIONS:-}" == true && "${RUNNER_ENVIRONMENT:-}" == github-hosted ]]; then
+    export TEST_RUNNER_GITHUB_ACTIONS=true
+fi
+
 mkdir -p artifacts
 mkdir -p build/reports
 
