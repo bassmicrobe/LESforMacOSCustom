@@ -11,7 +11,9 @@ static NSMutableDictionary *documentationTree ;
 
 #pragma mark - Support Functions and Classes
 
-NSInteger docSortFunction(NSString *a, NSString *b, __unused void *context) {
+static NSInteger docSortFunction(id left, id right, __unused void *context) {
+    NSString *a = left;
+    NSString *b = right;
     NSError *error = nil ;
     NSRegularExpression *parser = [NSRegularExpression regularExpressionWithPattern:@"^_\\d([\\d_])*"
                                                                             options:NSRegularExpressionUseUnicodeWordBoundaries
