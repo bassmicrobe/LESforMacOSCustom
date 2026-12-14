@@ -15,7 +15,7 @@ function testHttpDoAsyncRequestWithCachePolicyParamValues()
   if (type(_G["respCode"]) == "number" and type(_G["respBody"]) == "string" and type(_G["respHeaders"]) == "table" and _G["respCode"] > 0) then
     -- check return code
     assertIsEqual(200, _G["respCode"])
-    assertGreaterThan(0, string.len(_G["respBody"]))
+    assertIsEqual("redirected", _G["respBody"])
     return success()
   else
     return "Waiting for success..."
@@ -29,7 +29,7 @@ function testHttpDoAsyncRequestWithCachePolicyParam()
   _G["respBody"] = ""
   _G["respHeaders"] = {}
   hs.http.doAsyncRequest(
-    'http://google.com',
+    'https://redirect.les.invalid/start',
     'GET',
     nil,
     { ['accept-language'] = 'en', ['user-agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.88 Safari/537.36', Accept = '*/*' },
@@ -44,7 +44,7 @@ function testHttpDoAsyncRequestWithoutEnableRedirectAndCachePolicyParamValues()
   if (type(_G["respCode"]) == "number" and type(_G["respBody"]) == "string" and type(_G["respHeaders"]) == "table" and _G["respCode"] > 0) then
     -- check return code
     assertIsEqual(200, _G["respCode"])
-    assertGreaterThan(0, string.len(_G["respBody"]))
+    assertIsEqual("redirected", _G["respBody"])
     return success()
   else
     return "Waiting for success..."
@@ -58,7 +58,7 @@ function testHttpDoAsyncRequestWithoutEnableRedirectAndCachePolicyParam()
   _G["respBody"] = ""
   _G["respHeaders"] = {}
   hs.http.doAsyncRequest(
-    'http://google.com',
+    'https://redirect.les.invalid/start',
     'GET',
     nil,
     { ['accept-language'] = 'en', ['user-agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.88 Safari/537.36', Accept = '*/*' },
@@ -72,7 +72,7 @@ function testHttpDoAsyncRequestWithRedirectionValues()
   if (type(_G["respCode"]) == "number" and type(_G["respBody"]) == "string" and type(_G["respHeaders"]) == "table" and _G["respCode"] > 0) then
     -- check return code
     assertIsEqual(200, _G["respCode"])
-    assertGreaterThan(0, string.len(_G["respBody"]))
+    assertIsEqual("redirected", _G["respBody"])
     return success()
   else
     return "Waiting for success..."
@@ -86,7 +86,7 @@ function testHttpDoAsyncRequestWithRedirection()
   _G["respBody"] = ""
   _G["respHeaders"] = {}
   hs.http.doAsyncRequest(
-    'http://google.com',
+    'https://redirect.les.invalid/start',
     'GET',
     nil,
     { ['accept-language'] = 'en', ['user-agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.88 Safari/537.36', Accept = '*/*' },
@@ -114,7 +114,7 @@ function testHttpDoAsyncRequestWithoutRedirection()
   _G["respBody"] = ""
   _G["respHeaders"] = {}
   hs.http.doAsyncRequest(
-    'http://google.com',
+    'https://redirect.les.invalid/start',
     'GET',
     nil,
     { ['accept-language'] = 'en', ['user-agent'] = 'Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/100.0.4896.88 Safari/537.36', Accept = '*/*' },

@@ -275,7 +275,10 @@ function testUdpBroadcast()
   local function clientCallback(data) clientReadData = data end
   server = hs.socket.udp.server(port, serverCallback):receive()
   client = hs.socket.udp.new(clientCallback)
-  client:broadcast():send("Hi from client\n", "255.255.255.255", port, function()
+  -- The hosted VM has no LAN broadcast route. Exercise the socket option
+  -- and round trip over loopback there, retaining actual broadcast locally.
+  local host = os.getenv("GITHUB_ACTIONS") == "true" and "127.0.0.1" or "255.255.255.255"
+  client:broadcast():send("Hi from client\n", host, port, function()
     client:receive()
     server:write("Hello from server\n", "localhost", client:info().localPort)
   end)
@@ -293,13 +296,27 @@ function testUdpReusePortValues()
 end
 
 function testUdpReusePort()
-  local function server1Callback(data) server1ReadData = "server1:"..data end
-  local function server2Callback(data) server2ReadData = "server2:"..data end
+  -- Bind both listeners concurrently. The OS may pick either for unicast;
+  -- close the first receiver and let the other receive the next datagram.
+  local function send()
+    client:send("Hello\n", "127.0.0.1", port)
+  end
+  local function server1Callback(data)
+    server1ReadData = "server1:"..data
+    server1:close()
+    if not server2ReadData then send() end
+  end
+  local function server2Callback(data)
+    server2ReadData = "server2:"..data
+    server2:close()
+    if not server1ReadData then send() end
+  end
   server1 = hs.socket.udp.new():reusePort():listen(port):receiveOne(server1Callback)
   server2 = hs.socket.udp.new():reusePort():listen(port):receiveOne(server2Callback)
-  client = hs.socket.udp.new():broadcast()
-  client:send("Hello\n", "255.255.255.255", port, function() client:broadcast(false) end)
-
+  assertIsEqual(port, server1:info().localPort)
+  assertIsEqual(port, server2:info().localPort)
+  client = hs.socket.udp.new()
+  send()
   return success()
 end
 
@@ -327,7 +344,8 @@ function testUdpEnabledIpVersion()
   server1 = hs.socket.udp.new(server1Callback):enableIPv(4, false):reusePort():listen(port):receiveOne()
   server2 = hs.socket.udp.new(server2Callback):enableIPv(6, false):reusePort():listen(port):receiveOne()
   client = hs.socket.udp.new():setTimeout(1)
-  client:preferIPv(4):broadcast():send("Hello\n", "255.255.255.255", port)
+  client:preferIPv(4):send("Hello\n", "127.0.0.1", port)
+  client6 = hs.socket.udp.new():preferIPv(6):send("Hello\n", "::1", port)
   assertIsNil(client:enableIPv(0))
 
   return success()
@@ -377,12 +395,15 @@ function testUdpBufferSize()
   local function server2Callback(data) server2ReadData = data end
   local function server3Callback(data) server3ReadData = data end
   local function server4Callback(data) server4ReadData = data end
-  server1 = hs.socket.udp.new():reusePort():listen(port):setBufferSize(0):receiveOne(server1Callback)
-  server2 = hs.socket.udp.new():reusePort():listen(port):setBufferSize(4):receiveOne(server2Callback)
-  server3 = hs.socket.udp.new():reusePort():listen(port):setBufferSize(8):receiveOne(server3Callback)
-  server4 = hs.socket.udp.new():reusePort():listen(port):receiveOne(server4Callback)
-  client = hs.socket.udp.new():broadcast()
-  client:send("0123456789abcdef", "255.255.255.255", port, function() client:broadcast(false) end)
+  -- Each receiver gets the same payload on its own ephemeral loopback port.
+  server1 = hs.socket.udp.new():listen(0):setBufferSize(0):receiveOne(server1Callback)
+  server2 = hs.socket.udp.new():listen(0):setBufferSize(4):receiveOne(server2Callback)
+  server3 = hs.socket.udp.new():listen(0):setBufferSize(8):receiveOne(server3Callback)
+  server4 = hs.socket.udp.new():listen(0):receiveOne(server4Callback)
+  client = hs.socket.udp.new()
+  for _, receiver in ipairs({server1, server2, server3, server4}) do
+    client:send("0123456789abcdef", "127.0.0.1", receiver:info().localPort)
+  end
 
   local info = client:info()
   assertIsEqual(65535, info.maxReceiveIPv4BufferSize)

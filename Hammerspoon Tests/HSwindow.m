@@ -41,7 +41,16 @@
     RUN_LUA_TEST()
 }
 
+// Activating the test host is asynchronous. Keep the original assertions
+// and run them only after the console has actually acquired focus.
+- (void)waitForConsoleFocus {
+    [self luaTestWithCheckAndTimeOut:5
+                           setupCode:@"hs.openConsole(); return success()"
+                           checkCode:@"local w = hs.window.focusedWindow(); if w and w:pid() == hs.processInfo.processID and w:title() == 'Hammerspoon Console' then return success() end"];
+}
+
 - (void)testFocusedWindow {
+    [self waitForConsoleFocus];
     RUN_LUA_TEST()
 }
 
@@ -52,6 +61,7 @@
 }
 
 - (void)testTitle {
+    [self waitForConsoleFocus];
     RUN_LUA_TEST()
 }
 
@@ -61,6 +71,7 @@
 }
 
 - (void)testTopLeft {
+    [self waitForConsoleFocus];
     RUN_LUA_TEST()
 }
 
@@ -76,10 +87,12 @@
 }
 
 - (void)testPID {
+    [self waitForConsoleFocus];
     RUN_LUA_TEST()
 }
 
 - (void)testApplication {
+    [self waitForConsoleFocus];
     RUN_LUA_TEST()
 }
 
